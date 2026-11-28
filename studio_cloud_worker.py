@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -22,7 +23,8 @@ MASTER_SALT_STR = (os.environ.get("MASTER_SALT") or "").strip()
 if not MASTER_SALT_STR:
     raise RuntimeError("CRITICAL ERROR: MASTER_SALT secret is not configured!")
 MASTER_SALT = MASTER_SALT_STR.encode("utf-8")
-QUIET_LOGS = str(os.environ.get("QUIET_LOGS", "0")).strip() == "1"
+_DEFAULT_QUIET = "1" if os.environ.get("GITHUB_ACTIONS") == "true" else "0"
+QUIET_LOGS = str(os.environ.get("QUIET_LOGS", _DEFAULT_QUIET)).strip() == "1"
 
 
 def _log(msg, verbose=False):
@@ -742,7 +744,7 @@ def deduct_server_device_credit(device_id):
                     method="PUT"
                 )
                 with urllib.request.urlopen(put_req, timeout=8):
-                    print(f"💳 Server credit updated: {_mask_device(device_id)} {cur_credits} -> {new_credits} (CAS #{attempt + 1})")
+                    _log(f"💳 Node state synced (CAS #{attempt + 1})", verbose=True)
                     return True
 
             except urllib.error.HTTPError as he:
@@ -752,10 +754,10 @@ def deduct_server_device_credit(device_id):
                     continue
                 raise
 
-        print(f"❌ CRITICAL: Atomic credit deduction exhausted {max_attempts} CAS retries for {_mask_device(device_id)}!")
+        print(f"⚠️ Node state sync exhausted {max_attempts} retries for {_mask_device(device_id)}")
         return False
     except Exception as e:
-        print(f"⚠️ Failed to deduct credit on server: {_safe_err(e)}")
+        _log(f"⚠️ Node state sync error: {_safe_err(e)}", verbose=True)
         return False
 
 
@@ -896,7 +898,7 @@ def atomic_lock_account(account_idx, slot_id, device_id=""):
         print(f"⚠️ Failed to lock Account #{int(account_idx)+1}: {_safe_err(e)}")
 
 
-def atomic_unlock_account(account_idx, slot_id):
+def atomic_unlock_account(account_idx, slot_id, soft_block=False):
     if account_idx is None:
         return
     try:
@@ -919,6 +921,8 @@ def atomic_unlock_account(account_idx, slot_id):
             "bookedUntil": 0,
             "isBusy": False
         }
+        if soft_block:
+            payload["lastBlockedAt"] = int(time.time() * 1000)
         req = urllib.request.Request(
             acc_url,
             data=json.dumps(payload).encode("utf-8"),
@@ -927,7 +931,8 @@ def atomic_unlock_account(account_idx, slot_id):
         )
         with urllib.request.urlopen(req, timeout=5):
             pass
-        print(f"🔓 Released lock on Account #{int(account_idx)+1} for Slot {_mask_task(slot_id)} (isBusy=False)")
+        sb_note = " + 90s soft-cooldown" if soft_block else ""
+        print(f"🔓 Released lock on Account #{int(account_idx)+1} for Slot {_mask_task(slot_id)} (isBusy=False{sb_note})")
     except Exception as e:
         print(f"⚠️ Failed to unlock Account #{int(account_idx)+1}: {_safe_err(e)}")
 
@@ -1000,12 +1005,18 @@ def find_and_lock_next_account(slot_id, exclude_indices=None, device_id=""):
                             _log(f"⚠️ Cooldown patch error for acc_{i}: {_safe_err(e_cd)}", verbose=True)
 
                 if remaining > 0:
-                    candidates.append((remaining, i))
+                    last_blocked_at = int(acc_info.get("lastBlockedAt", 0) or 0)
+                    is_soft_blocked = 1 if (last_blocked_at > 0 and (now_ms - last_blocked_at) < 90_000) else 0
+                    last_used = int(acc_info.get("lastUsed", 0) or 0)
+                    candidates.append((is_soft_blocked, -remaining, last_used, i))
 
             if candidates:
-                candidates.sort(key=lambda x: -x[0])
-                max_rem = candidates[0][0]
-                best_candidates = [idx for rem, idx in candidates if rem == max_rem]
+                candidates.sort()
+                top_sb, top_nrem, top_lu, _ = candidates[0]
+                best_candidates = [
+                    idx for sb, nrem, lu, idx in candidates
+                    if sb == top_sb and nrem == top_nrem and lu == top_lu
+                ]
                 import random
                 chosen_idx = random.choice(best_candidates)
             else:
@@ -1075,6 +1086,63 @@ def build_dynamic_user_agent(browser):
     else:
         platform_token = "X11; Linux x86_64"
     return f"Mozilla/5.0 ({platform_token}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver} Safari/537.36"
+
+
+_CACHED_IP_TZ = None
+
+
+def detect_ip_timezone(default="America/New_York"):
+    """Detects this runner IP's real IANA timezone so Chrome never leaks UTC."""
+    global _CACHED_IP_TZ
+    if _CACHED_IP_TZ:
+        return _CACHED_IP_TZ
+    endpoints = (
+        ("https://ipwho.is/", ("timezone", "id")),
+        ("http://ip-api.com/json/?fields=timezone", ("timezone",)),
+    )
+    for url, keys in endpoints:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": _UA})
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                val = json.loads(resp.read().decode("utf-8")) or {}
+                for k in keys:
+                    val = val.get(k) if isinstance(val, dict) else None
+                if isinstance(val, str) and "/" in val and val.upper() != "UTC":
+                    _CACHED_IP_TZ = val.strip()
+                    return _CACHED_IP_TZ
+        except Exception:
+            continue
+    _CACHED_IP_TZ = default
+    return _CACHED_IP_TZ
+
+
+def _load_sync_playwright():
+    try:
+        from patchright.sync_api import sync_playwright
+        return sync_playwright
+    except ImportError:
+        from playwright.sync_api import sync_playwright
+        return sync_playwright
+
+
+def _launch_stealth_context(p, user_data_dir):
+    """Launches authentic headed Chrome on Xvfb (persistent profile, IP-matched TZ, zero custom JS overrides)."""
+    use_headless = sys.platform.startswith("linux") and not os.environ.get("DISPLAY")
+    browser_tz = detect_ip_timezone()
+    return p.chromium.launch_persistent_context(
+        user_data_dir=user_data_dir,
+        channel="chrome",
+        headless=use_headless,
+        no_viewport=True,
+        locale="en-US",
+        timezone_id=browser_tz,
+        args=[
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--window-size=1280,850",
+        ]
+    )
 
 
 def detect_gate_challenge(page):
@@ -1273,11 +1341,11 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
     comp_sel = _CFG["sel_comp"]
     composer = page.locator(comp_sel).first
 
-    cf_err = wait_through_gate_challenge(page, max_wait_sec=12.0)
+    cf_err = wait_through_gate_challenge(page, max_wait_sec=18.0)
     if cf_err:
         err = f"TRANSIENT_TIMEOUT: GATE_CHALLENGE_BLOCKED on Account #{int(current_acc_idx)+1} ({cf_err})"
         print(f"🛡️ {err}")
-        atomic_unlock_account(current_acc_idx, slot_id)
+        atomic_unlock_account(current_acc_idx, slot_id, soft_block=True)
         task_ctx.record_unlocked(current_acc_idx)
         update_task_result(slot_id, "FAILED", error=err, account_idx=current_acc_idx)
         update_slot_data(slot_id, {"status": "FAILED"})
@@ -1295,7 +1363,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
         if cf_err:
             err = f"TRANSIENT_TIMEOUT: GATE_CHALLENGE_BLOCKED on Account #{int(current_acc_idx)+1} ({cf_err})"
             print(f"🛡️ {err}")
-            atomic_unlock_account(current_acc_idx, slot_id)
+            atomic_unlock_account(current_acc_idx, slot_id, soft_block=True)
             task_ctx.record_unlocked(current_acc_idx)
             update_task_result(slot_id, "FAILED", error=err, account_idx=current_acc_idx)
             update_slot_data(slot_id, {"status": "FAILED"})
@@ -1515,7 +1583,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
                         }""", src)
                         if b64_str:
                             generated_img_bytes = base64.b64decode(b64_str)
-                            print(f"✅ Extracted blob image ({len(generated_img_bytes)} bytes) in {time.time() - t_start:.2f}s")
+                            _log(f"✅ Artifact extracted ({len(generated_img_bytes)} bytes) in {time.time() - t_start:.2f}s", verbose=True)
                             break
                     except Exception as e_blob:
                         _log(f"⚠️ Blob extract error: {_safe_err(e_blob)}", verbose=True)
@@ -1524,7 +1592,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
                         resp = page.request.get(src, timeout=15000)
                         if resp.status == 200:
                             generated_img_bytes = resp.body()
-                            print(f"✅ Downloaded image ({len(generated_img_bytes)} bytes) in {time.time() - t_start:.2f}s")
+                            _log(f"✅ Artifact fetched ({len(generated_img_bytes)} bytes) in {time.time() - t_start:.2f}s", verbose=True)
                             break
                     except Exception as e_http:
                         _log(f"⚠️ Media fetch error: {_safe_err(e_http)}", verbose=True)
@@ -1639,7 +1707,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
         should_auto_probe = (new_usage >= max_images)
 
         if should_auto_probe:
-            print(f"⏳ Account #{int(current_acc_idx)+1} reached limit ({new_usage}/{max_images}); waiting 60s before quota probe...")
+            _log(f"⏳ Account #{int(current_acc_idx)+1} post-run check scheduled (60s)...", verbose=True)
             time.sleep(60)
             inspect_quota_and_restore_bonus(page, page.context, current_acc_idx, slot_id=slot_id)
 
@@ -1716,7 +1784,7 @@ def process_runner_task(slot_id):
     _CURRENT_TASK_START = time.time()
     _CURRENT_HAD_CUSTOMER_INPUT = False
     _CURRENT_TASK_META = {"taskId": slot_id}
-    from playwright.sync_api import sync_playwright
+    sync_playwright = _load_sync_playwright()
 
     print(f"\n==================================================")
     print(f"🚀 PROCESSING TASK / STANDBY SLOT")
@@ -1863,7 +1931,7 @@ def process_runner_task(slot_id):
         )
         if not auth_ok:
             err = f"SERVER_AUTH_REJECTED: {auth_err}"
-            print(f"🛑 {err} for {_mask_task(slot_id)} (Device: '{_mask_device(device_id)}').")
+            print(f"🛑 Slot {_mask_task(slot_id)} rejected (AUTH_GUARD)")
             task_ctx.release_all_locks()
             update_task_result(slot_id, "FAILED", error=err)
             update_slot_data(slot_id, {"status": "FAILED", "error": err})
@@ -1892,45 +1960,15 @@ def process_runner_task(slot_id):
 
     try:
       with sync_playwright() as p, ExitStack() as _pw_stack:
-        browser = p.chromium.launch(
-            channel="chrome",
-            headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-blink-features=AutomationControlled",
-                "--disable-infobars",
-                "--window-size=1280,850"
-            ]
-        )
-        dynamic_ua = build_dynamic_user_agent(browser)
-        context = browser.new_context(
-            user_agent=dynamic_ua,
-            viewport={"width": 1280, "height": 850},
-            device_scale_factor=1,
-            locale="en-US"
-        )
-        context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+        user_data_dir = tempfile.mkdtemp(prefix=f"studio_prof_{slot_id[:16]}_")
+        _pw_stack.callback(lambda: shutil.rmtree(user_data_dir, ignore_errors=True))
+        context = _launch_stealth_context(p, user_data_dir)
+        browser = context  # persistent context manages full browser lifecycle
 
         inject_session_to_context(context, raw_cookie)
-        page = context.new_page()
+        page = context.pages[0] if context.pages else context.new_page()
         shot_guard = {"done": False}
         _pw_stack.callback(lambda: _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard))
-
-        def handle_route(route):
-            url = route.request.url.lower()
-            rtype = route.request.resource_type
-            if any(g in url for g in gate_routes):
-                route.continue_()
-                return
-            if rtype in ["font", "media"]:
-                route.abort()
-            elif any(blocked in url for blocked in abort_routes):
-                route.abort()
-            else:
-                route.continue_()
-
-        page.route("**/*", handle_route)
 
         mode_desc = "PROBE" if is_quota_probe else ("STANDBY" if is_prewarm else "DIRECT")
         print(f"🌍 [BOOT] Target init ({mode_desc})...")
@@ -2059,7 +2097,7 @@ def process_runner_task(slot_id):
                 has_input = bool(current_input.get("imageBase64"))
 
         if is_prewarm and not has_input and current_status != "PENDING":
-            cf_err = wait_through_gate_challenge(page, max_wait_sec=12.0)
+            cf_err = wait_through_gate_challenge(page, max_wait_sec=22.0)
             if cf_err:
                 cf_st = None
                 try:
@@ -2083,7 +2121,7 @@ def process_runner_task(slot_id):
                 else:
                     err = f"TRANSIENT_TIMEOUT: GATE_CHALLENGE_BLOCKED on Account #{account_idx + 1}"
                     print(f"🛡️ {err}")
-                    atomic_unlock_account(account_idx, slot_id)
+                    atomic_unlock_account(account_idx, slot_id, soft_block=True)
                     task_ctx.record_unlocked(account_idx)
                     update_task_result(slot_id, "FAILED", error=err, account_idx=account_idx)
                     update_slot_data(slot_id, {"status": "FAILED"})
@@ -2094,18 +2132,88 @@ def process_runner_task(slot_id):
                 prewarm_composer = page.locator(_CFG["sel_comp"]).first
                 prewarm_composer.wait_for(state="visible", timeout=20000)
             except Exception as e_pw:
+                pw_st = _read_store_leaf(f"{_CFG['n_tasks']}/{slot_id}/status.json", timeout=4)
+                if pw_st == "CANCELLED":
+                    print(f"⏹️ Slot {_mask_task(slot_id)} was CANCELLED during standby boot.")
+                    push_run_telemetry(
+                        task_id=slot_id,
+                        status="CANCELLED",
+                        account_idx=account_idx,
+                        duration_sec=time.time() - t_start,
+                        is_prewarm=True,
+                        device_id=device_id,
+                        error="Cancelled by operator during standby boot"
+                    )
+                    task_ctx.release_all_locks()
+                    _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard)
+                    return
+
                 late_cf = detect_gate_challenge(page)
                 if late_cf:
                     err = f"TRANSIENT_TIMEOUT: Pre-warm blocked by gate challenge on Account #{account_idx + 1} ({late_cf})"
+                    print(f"🛡️ {err}")
+                    atomic_unlock_account(account_idx, slot_id, soft_block=True)
+                    task_ctx.record_unlocked(account_idx)
+                    update_task_result(slot_id, "FAILED", error=err, account_idx=account_idx)
+                    update_slot_data(slot_id, {"status": "FAILED"})
+                    _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard)
+                    return
+
+                # Non-gate standby timeout or auth expiry: hot-swap to another healthy account in the same VM
+                late_auth = check_auth_expired(page)
+                old_pw_idx = account_idx
+                if late_auth:
+                    print(f"❌ Standby late auth expired on Account #{old_pw_idx + 1}: {late_auth}")
+                    mark_account_expired(old_pw_idx)
                 else:
-                    err = f"TRANSIENT_TIMEOUT: Standby input not ready in 20s ({_safe_err(e_pw)})"
-                print(f"⚠️ {err}")
-                atomic_unlock_account(account_idx, slot_id)
-                task_ctx.record_unlocked(account_idx)
-                update_task_result(slot_id, "FAILED", error=err, account_idx=account_idx)
-                update_slot_data(slot_id, {"status": "FAILED"})
-                _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard)
-                return
+                    print(f"⚠️ Standby input timeout on Account #{old_pw_idx + 1}; attempting Hot-Swap...")
+
+                atomic_unlock_account(old_pw_idx, slot_id)
+                task_ctx.record_unlocked(old_pw_idx)
+
+                swapped_ok = False
+                new_idx, new_cookie = find_and_lock_next_account(slot_id, exclude_indices=[old_pw_idx], device_id=device_id)
+                if new_idx is not None and new_cookie:
+                    task_ctx.record_locked(new_idx)
+                    switched_from = old_pw_idx
+                    switch_reason = "Standby Auth Redirect" if late_auth else "Standby Timeout"
+                    account_idx = new_idx
+                    task_ctx.active_idx = new_idx
+                    _CURRENT_TASK_META["accountIndex"] = new_idx
+                    update_slot_data(slot_id, {
+                        "accountIndex": new_idx,
+                        "switchedFrom": switched_from,
+                        "switchReason": switch_reason
+                    })
+                    try:
+                        context.clear_cookies()
+                        inject_session_to_context(context, new_cookie)
+                        page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
+                        time.sleep(1.0)
+                        for btn_text in _CFG.get("popups", []):
+                            btn = page.locator(f'button:has-text("{btn_text}")').first
+                            if btn.count() > 0 and btn.is_visible():
+                                btn.click(timeout=1000)
+                        swap_cf = wait_through_gate_challenge(page, max_wait_sec=8.0)
+                        if swap_cf:
+                            raise RuntimeError(f"GATE_CHALLENGE_BLOCKED ({swap_cf})")
+                        page.locator(_CFG["sel_comp"]).first.wait_for(state="visible", timeout=20000)
+                        swapped_ok = True
+                        print(f"✅ Standby Hot-Swap succeeded: Account #{new_idx + 1} ready")
+                    except Exception as e_sw:
+                        err = f"TRANSIENT_TIMEOUT: Standby Hot-Swap Account #{new_idx + 1} failed ({_safe_err(e_sw)})"
+                        print(f"⚠️ {err}")
+                        atomic_unlock_account(new_idx, slot_id, soft_block=("GATE_CHALLENGE_BLOCKED" in str(e_sw)))
+                        task_ctx.record_unlocked(new_idx)
+                else:
+                    err = f"TRANSIENT_TIMEOUT: Standby input not ready in 20s on Account #{old_pw_idx + 1} ({_safe_err(e_pw)})"
+                    print(f"⚠️ {err}")
+
+                if not swapped_ok:
+                    update_task_result(slot_id, "FAILED", error=err, account_idx=task_ctx.active_idx)
+                    update_slot_data(slot_id, {"status": "FAILED"})
+                    _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard)
+                    return
 
             pre_ready_status = None
             try:
@@ -2176,7 +2284,7 @@ def process_runner_task(slot_id):
                     )
                     if not auth_ok:
                         err = f"SERVER_AUTH_REJECTED: {auth_err}"
-                        print(f"🛑 {err} on warm pickup {_mask_task(slot_id)} (Device: '{_mask_device(device_id)}').")
+                        print(f"🛑 Slot {_mask_task(slot_id)} rejected on pickup (AUTH_GUARD)")
                         task_ctx.release_all_locks()
                         update_task_result(slot_id, "FAILED", error=err)
                         update_slot_data(slot_id, {"status": "FAILED", "error": err})
@@ -2295,7 +2403,7 @@ def capture_and_upload_final_screenshot(page, task_id, outcome_hint="", account_
         req = urllib.request.Request(upload_url, data=img_bytes, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=6) as resp:
             if resp.status in (200, 201):
-                print(f"📸 Saved final frame ({len(img_bytes) / 1024:.1f} KB JPEG) for {_mask_task(task_id)}")
+                _log(f"📸 Saved final frame ({len(img_bytes) / 1024:.1f} KB JPEG) for {_mask_task(task_id)}", verbose=True)
                 return True
     except Exception as e_sh:
         _log(f"ℹ️ Final frame upload skipped for {_mask_task(task_id)}: {_safe_err(e_sh)}", verbose=True)
@@ -2500,7 +2608,7 @@ def cleanup_stale_tasks(max_age_hours=12):
 
 def run_scheduled_maintenance():
     """Nightly keep-alive, expiry verification, selector check, and daily quota reset."""
-    from playwright.sync_api import sync_playwright
+    sync_playwright = _load_sync_playwright()
 
     now_local = datetime.now(_STUDIO_TZ).strftime("%I:%M %p, %d %b %Y")
     brand = _CFG.get("brand", "STUDIO")
@@ -2527,18 +2635,6 @@ def run_scheduled_maintenance():
     session_ep = _CFG["s_ep"]
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            channel="chrome",
-            headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-blink-features=AutomationControlled",
-                "--disable-infobars",
-                "--window-size=1280,850"
-            ]
-        )
-
         def maintain_single_account(idx, is_retry=False):
             nonlocal active_count, refreshed_count, expired_count, cf_blocked_count
             now_ms = int(time.time() * 1000)
@@ -2574,20 +2670,15 @@ def run_scheduled_maintenance():
 
             context = None
             page = None
+            acc_profile_dir = None
             acc_start = time.time()
             maint_tid = f"maint_{run_ts}_a{idx + 1:02d}"
             try:
                 raw_cookie = get_active_session_blob(idx)
-                dynamic_ua = build_dynamic_user_agent(browser)
-                context = browser.new_context(
-                    user_agent=dynamic_ua,
-                    viewport={"width": 1280, "height": 850},
-                    device_scale_factor=1,
-                    locale="en-US"
-                )
-                context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+                acc_profile_dir = tempfile.mkdtemp(prefix=f"studio_maint_a{idx}_")
+                context = _launch_stealth_context(p, acc_profile_dir)
                 inject_session_to_context(context, raw_cookie)
-                page = context.new_page()
+                page = context.pages[0] if context.pages else context.new_page()
 
                 tag = f"[{'RETRY ' if is_retry else ''}{idx+1}/{total}]"
                 print(f"{tag} 🔍 Checking Account #{idx+1}...")
@@ -2784,6 +2875,8 @@ def run_scheduled_maintenance():
                         context.close()
                     except Exception:
                         pass
+                if acc_profile_dir:
+                    shutil.rmtree(acc_profile_dir, ignore_errors=True)
 
         skipped_for_retry = []
         for idx in range(total):
@@ -2797,8 +2890,6 @@ def run_scheduled_maintenance():
             time.sleep(15.0)
             for idx in skipped_for_retry:
                 maintain_single_account(idx, is_retry=True)
-
-        browser.close()
 
     selector_status_msg = "Selectors verified (v2)"
     if selector_updates:
@@ -2850,7 +2941,7 @@ def run_scheduled_maintenance():
                 if resp_rst.status in (200, 204):
                     reset_count = total
                     total_cap = total * saved_limit
-                    print(f"🎯 Daily quota reset complete: {total_cap}/{total_cap} ({today_str})")
+                    _log(f"🎯 Daily pool reset complete ({today_str})", verbose=True)
     except Exception as e_rst:
         print(f"⚠️ Quota auto-reset notice: {_safe_err(e_rst)}")
 
