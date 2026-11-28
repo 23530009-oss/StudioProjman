@@ -26,11 +26,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: pip-cache-${{ runner.os }}-playwright
+          key: pip-cache-${{ runner.os }}-patchright-v1
 
       - name: Install Runtime Dependencies
         run: |
-          pip install playwright cryptography
+          pip install patchright cryptography
+          command -v xvfb-run >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq xvfb)
 
       - name: Execute Scheduled Maintenance
         env:
@@ -39,4 +40,4 @@ jobs:
           QUIET_LOGS: "1"
         run: |
           echo "Starting scheduled maintenance (${{ github.event.inputs.reason || 'Triggered' }}) at $(date)"
-          python3 studio_cloud_worker.py "nightly_maintenance"
+          xvfb-run --auto-servernum --server-args="-screen 0 1280x850x24" python3 studio_cloud_worker.py "nightly_maintenance"
