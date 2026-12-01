@@ -966,7 +966,10 @@ def find_and_lock_next_account(slot_id, exclude_indices=None, device_id=""):
                 if i in exclude_indices:
                     continue
                 acc_info = status_data.get(f"acc_{i}", {})
-                if acc_info.get("isExpired", False):
+                if acc_info.get("isExpired", False) or acc_info.get("isDisabled", False):
+                    continue
+                ded_dev = str(acc_info.get("dedicatedDeviceId") or "").strip()
+                if ded_dev and ded_dev != str(device_id or "").strip():
                     continue
 
                 booked_until = int(acc_info.get("bookedUntil", 0))
