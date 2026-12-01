@@ -241,43 +241,72 @@ def dispatch_admin_alert(message):
         api_token = os.environ.get("ALERT_API_TOKEN") or os.environ.get("API_TOKEN") or ""
         chat_id = os.environ.get("ADMIN_CHAT_ID") or ""
         is_enabled = True
+        extra_chats = []
+        backup_cfg = {}
 
         try:
             req = urllib.request.Request(config_url, headers={"User-Agent": _UA})
             with urllib.request.urlopen(req, timeout=4) as resp:
                 cfg = json.loads(resp.read().decode("utf-8"))
-                if cfg:
-                    is_enabled = cfg.get("enabled", True)
-                    api_url = cfg.get("apiUrl", api_url)
-                    id_instance = cfg.get("idInstance", id_instance)
-                    api_token = cfg.get("apiTokenInstance", api_token)
-                    chat_id = cfg.get("recipientChatId", chat_id)
+                if isinstance(cfg, dict):
+                    alerts_cfg = cfg.get("alerts") if isinstance(cfg.get("alerts"), dict) else {}
+                    is_enabled = (cfg.get("enabled", True) is not False) and (alerts_cfg.get("masterEnabled", True) is not False)
+                    msg_up = str(message or "").upper()
+                    if "MAINTENANCE" in msg_up and alerts_cfg.get("maintenance", True) is False:
+                        return False
+                    if ("SESSION EXPIRED" in msg_up or "COOLDOWN CONFIRMED" in msg_up) and alerts_cfg.get("expiredAccount", True) is False:
+                        return False
+                    if "BONUS QUOTA" in msg_up and alerts_cfg.get("otherAlerts", True) is False:
+                        return False
+                    api_url = cfg.get("apiUrl") or api_url
+                    id_instance = cfg.get("idInstance") or id_instance
+                    api_token = cfg.get("apiTokenInstance") or api_token
+                    chat_id = cfg.get("recipientChatId") or chat_id
+                    if isinstance(cfg.get("backup"), dict):
+                        backup_cfg = cfg["backup"]
+                    for t in (cfg.get("extraTargets") or []):
+                        if isinstance(t, dict) and t.get("active", True) is not False and t.get("chatId"):
+                            extra_chats.append(str(t["chatId"]).strip())
         except Exception:
             pass
 
         if not is_enabled or not api_url or not id_instance or not api_token or not chat_id:
             return False
 
-        _mask_gha_secret(api_url)
-        _mask_gha_secret(api_token)
-        _mask_gha_secret(id_instance)
-        _mask_gha_secret(chat_id)
+        for sv in (api_url, api_token, id_instance, chat_id, backup_cfg.get("apiTokenInstance", "")):
+            _mask_gha_secret(sv)
 
         alert_tpl = _CFG.get("alert_tpl", "")
         if not alert_tpl:
             return False
 
-        url = f"{api_url.rstrip('/')}{alert_tpl.format(id_instance=id_instance, api_token=api_token)}"
-        payload = {"chatId": chat_id, "message": message}
-        data_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        send_req = urllib.request.Request(
-            url,
-            data=data_bytes,
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            method="POST"
-        )
-        with urllib.request.urlopen(send_req, timeout=10) as r:
-            return r.status in (200, 201)
+        def _post_one(base_u, inst_id, tok, target_cid):
+            u = f"{str(base_u).rstrip('/')}{alert_tpl.format(id_instance=inst_id, api_token=tok)}"
+            data_bytes = json.dumps({"chatId": target_cid, "message": message}, ensure_ascii=False).encode("utf-8")
+            s_req = urllib.request.Request(u, data=data_bytes, headers={"Content-Type": "application/json; charset=utf-8"}, method="POST")
+            with urllib.request.urlopen(s_req, timeout=10) as r:
+                return r.status in (200, 201)
+
+        all_targets = []
+        for cid in [chat_id] + extra_chats:
+            if cid and cid not in all_targets:
+                all_targets.append(cid)
+
+        any_ok = False
+        for cid in all_targets:
+            ok_sent = False
+            try:
+                ok_sent = _post_one(api_url, id_instance, api_token, cid)
+            except Exception:
+                ok_sent = False
+            if not ok_sent and backup_cfg.get("autoFailover", True) is not False and backup_cfg.get("apiUrl") and backup_cfg.get("idInstance") and backup_cfg.get("apiTokenInstance"):
+                try:
+                    ok_sent = _post_one(backup_cfg["apiUrl"], backup_cfg["idInstance"], backup_cfg["apiTokenInstance"], cid)
+                except Exception:
+                    ok_sent = False
+            if ok_sent:
+                any_ok = True
+        return any_ok
     except Exception as e:
         _log(f"⚠️ Notice dispatching admin alert: {type(e).__name__}", verbose=True)
         return False
