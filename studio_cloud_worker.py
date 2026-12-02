@@ -991,6 +991,14 @@ def find_and_lock_next_account(slot_id, exclude_indices=None, device_id=""):
             candidates = []
             busy_count = 0
 
+            clean_dev = str(device_id or "").strip()
+            strict_map = (status_data.get("routingMeta") or {}).get("strictDevices") or {}
+            has_own_ded = bool(clean_dev and any(
+                str((status_data.get(f"acc_{j}") or {}).get("dedicatedDeviceId") or "").strip() == clean_dev
+                for j in range(total_accounts)
+            ))
+            is_strict_dev = bool(clean_dev and strict_map.get(clean_dev) and has_own_ded)
+
             for i in range(total_accounts):
                 if i in exclude_indices:
                     continue
@@ -999,6 +1007,8 @@ def find_and_lock_next_account(slot_id, exclude_indices=None, device_id=""):
                     continue
                 ded_dev = str(acc_info.get("dedicatedDeviceId") or "").strip()
                 if ded_dev and ded_dev != str(device_id or "").strip():
+                    continue
+                if is_strict_dev and ded_dev != clean_dev:
                     continue
 
                 booked_until = int(acc_info.get("bookedUntil", 0))
