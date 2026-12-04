@@ -416,7 +416,12 @@ def _build_structured_cookie_jar(raw_cookies, skip_names=None, allowed_domains=N
         except Exception:
             pass
 
-        host_group = next((d for d in allowed if d in domain), primary_host or "default")
+        if primary_host and domain in (primary_host, f".{primary_host}"):
+            host_group = primary_host
+        elif domain:
+            host_group = domain.lstrip(".")
+        else:
+            host_group = primary_host or "default"
         key = (name, host_group)
         if key not in dedup or _prefer_dot_domain(raw_dom_map[key], domain, name):
             dedup[key] = entry
@@ -425,20 +430,77 @@ def _build_structured_cookie_jar(raw_cookies, skip_names=None, allowed_domains=N
     return list(dedup.values()), has_auth_token
 
 
+_LS_IDENTITY_KEYS = tuple(_CFG.get("ls_keys") or ())
+_LS_IDENTITY_PREFIXES = tuple(_CFG.get("ls_pfx") or ())
+_ACTIVE_LS_BY_CTX = {}
+
+
+def _filter_identity_ls_map(raw_ls) -> dict:
+    if not isinstance(raw_ls, dict):
+        return {}
+    out = {}
+    for k, v in raw_ls.items():
+        ks = str(k or "").strip()
+        if not ks or not isinstance(v, str) or not v:
+            continue
+        if ks in _LS_IDENTITY_KEYS or any(ks.startswith(pfx) for pfx in _LS_IDENTITY_PREFIXES):
+            out[ks] = v
+    return out
+
+
+def _extract_session_parts(raw_session_blob):
+    """Splits a baseline/fresh session blob into (cookies_blob, local_storage_dict)."""
+    if isinstance(raw_session_blob, dict):
+        cookies_part = raw_session_blob.get("cookies")
+        if cookies_part is None:
+            cookies_part = raw_session_blob.get("cookie", "")
+        ls_part = _filter_identity_ls_map(raw_session_blob.get("localStorage") or raw_session_blob.get("local_storage"))
+        return cookies_part, ls_part
+
+    if isinstance(raw_session_blob, str):
+        s = raw_session_blob.strip()
+        if s.startswith("{"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    cookies_part = parsed.get("cookies")
+                    if cookies_part is None:
+                        cookies_part = parsed.get("cookie", "")
+                    ls_part = _filter_identity_ls_map(parsed.get("localStorage") or parsed.get("local_storage"))
+                    return cookies_part, ls_part
+            except Exception:
+                pass
+    return raw_session_blob, {}
+
+
+def _has_session_auth_token(raw_session_blob) -> bool:
+    cookies_part, _ = _extract_session_parts(raw_session_blob)
+    ck_tok = _CFG.get("ck_tok") or []
+    tok_hint = ck_tok[0] if ck_tok else "session-token"
+    if isinstance(cookies_part, list):
+        return any(tok_hint in str((c or {}).get("name") or "") and str((c or {}).get("value") or "") for c in cookies_part if isinstance(c, dict))
+    if isinstance(cookies_part, str):
+        return tok_hint in cookies_part and len(cookies_part.strip()) > 30
+    return False
+
+
 def _get_baseline_session_blob(acc_obj):
     if not isinstance(acc_obj, dict):
         return ""
     jar = acc_obj.get("cookies")
-    if isinstance(jar, list) and len(jar) > 0:
-        return jar
-    return acc_obj.get("cookie", "")
+    cookies_blob = jar if (isinstance(jar, list) and len(jar) > 0) else acc_obj.get("cookie", "")
+    ls_map = _filter_identity_ls_map(acc_obj.get("local_storage") or acc_obj.get("localStorage"))
+    if ls_map:
+        return {"cookies": cookies_blob, "localStorage": ls_map}
+    return cookies_blob
 
 
 def _session_blobs_equal(blob_a, blob_b) -> bool:
     def _norm(b):
-        if isinstance(b, list):
-            return json.dumps(b, sort_keys=True, separators=(",", ":"))
-        s = str(b or "").strip()
+        ck_part, _ = _extract_session_parts(b)
+        if isinstance(ck_part, list):
+            return json.dumps(ck_part, sort_keys=True, separators=(",", ":"))
+        s = str(ck_part or "").strip()
         if s.startswith("["):
             try:
                 parsed = json.loads(s)
@@ -450,7 +512,109 @@ def _session_blobs_equal(blob_a, blob_b) -> bool:
     return _norm(blob_a) == _norm(blob_b)
 
 
-def sync_session_state(context, account_idx):
+def _read_page_local_storage(page) -> dict:
+    if page is None:
+        return {}
+    try:
+        if page.is_closed():
+            return {}
+        raw_ls = page.evaluate("""() => {
+            try {
+                const out = {};
+                for (let i = 0; i < window.localStorage.length; i++) {
+                    const k = window.localStorage.key(i);
+                    if (k) out[k] = window.localStorage.getItem(k);
+                }
+                return out;
+            } catch (e) { return {}; }
+        }""")
+        return _filter_identity_ls_map(raw_ls)
+    except Exception:
+        return {}
+
+
+def _inject_local_storage_on_page(page, ls_map: dict):
+    if page is None or not isinstance(ls_map, dict) or not ls_map:
+        return
+    try:
+        if page.is_closed():
+            return
+        clean_ls = _filter_identity_ls_map(ls_map)
+        if not clean_ls:
+            return
+        payload_json = json.dumps(clean_ls, ensure_ascii=False)
+        primary_host = str(_CFG.get("c_host") or "").strip().lower()
+        if not primary_host:
+            return
+        init_js = f"""(() => {{
+  try {{
+    const h = (window.location && window.location.hostname || "").toLowerCase();
+    if (h === {json.dumps(primary_host)} || h.endsWith("." + {json.dumps(primary_host)})) {{
+      const data = {payload_json};
+      for (const [k, v] of Object.entries(data)) {{
+        if (typeof v === "string" && window.localStorage.getItem(k) === null) {{
+          window.localStorage.setItem(k, v);
+        }}
+      }}
+    }}
+  }} catch (e) {{}}
+}})();"""
+        page.add_init_script(init_js)
+        _log(f"💾 Armed {len(clean_ls)} identity localStorage key(s) on page", verbose=True)
+    except Exception as e_ls:
+        _log(f"⚠️ localStorage init notice: {_safe_err(e_ls)}", verbose=True)
+
+
+def _hotswap_prepare_clean_page(context, current_page):
+    """Wipes origin storage (localStorage/IndexedDB/cache) and opens a clean page BEFORE closing old tab."""
+    origins = []
+    t_url = str(_CFG.get("t_url") or "").strip().rstrip("/")
+    if t_url:
+        origins.append(t_url)
+    for d in (_CFG.get("c_doms") or []):
+        clean_d = str(d or "").strip().lstrip(".")
+        if clean_d:
+            origins.extend((f"https://{clean_d}", f"https://auth.{clean_d}"))
+    origins = list(dict.fromkeys(origins))
+
+    if current_page is not None:
+        try:
+            if not current_page.is_closed():
+                try:
+                    cdp = context.new_cdp_session(current_page)
+                    for origin in origins:
+                        try:
+                            cdp.send("Storage.clearDataForOrigin", {"origin": origin, "storageTypes": "all"})
+                        except Exception:
+                            pass
+                    try:
+                        cdp.detach()
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+                try:
+                    current_page.evaluate("() => { try { window.localStorage.clear(); window.sessionStorage.clear(); } catch(e) {} }")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    try:
+        context.clear_cookies()
+    except Exception:
+        pass
+    _ACTIVE_LS_BY_CTX.pop(id(context), None)
+    new_page = context.new_page()
+    if current_page is not None and current_page is not new_page:
+        try:
+            if not current_page.is_closed():
+                current_page.close()
+        except Exception:
+            pass
+    return new_page
+
+
+def sync_session_state(context, account_idx, page=None, fallback_ls=None):
     if account_idx is None or context is None:
         return False
     try:
@@ -469,7 +633,19 @@ def sync_session_state(context, account_idx):
         if not has_auth_token or not jar:
             return False
 
-        cookie_blob_json = json.dumps(jar, separators=(",", ":"), ensure_ascii=False)
+        ctx_ls = _ACTIVE_LS_BY_CTX.get(id(context))
+        ls_map = dict(_filter_identity_ls_map(fallback_ls if fallback_ls is not None else ctx_ls))
+        live_ls = _read_page_local_storage(page)
+        if live_ls:
+            ls_map.update(live_ls)
+        if ls_map:
+            _ACTIVE_LS_BY_CTX[id(context)] = dict(ls_map)
+
+        if ls_map:
+            session_payload = {"cookies": jar, "localStorage": ls_map}
+            cookie_blob_json = json.dumps(session_payload, separators=(",", ":"), ensure_ascii=False)
+        else:
+            cookie_blob_json = json.dumps(jar, separators=(",", ":"), ensure_ascii=False)
         encrypted_b64 = encrypt_data_aes(cookie_blob_json)
         now_ms = int(time.time() * 1000)
 
@@ -644,11 +820,16 @@ def _parse_cookie_items_for_playwright(raw_session_blob):
     return out
 
 
-def inject_session_to_context(context, raw_cookie_str):
+def inject_session_to_context(context, raw_cookie_str, page=None):
     added = 0
     skipped = 0
-    pw_cookies = _parse_cookie_items_for_playwright(raw_cookie_str)
+    cookies_blob, ls_map = _extract_session_parts(raw_cookie_str)
+    pw_cookies = _parse_cookie_items_for_playwright(cookies_blob)
+    did_ck_name = str(_CFG.get("did_ck") or "").strip()
+    oai_did_val = None
     for pw_c in pw_cookies:
+        if did_ck_name and pw_c.get("name") == did_ck_name and not oai_did_val and pw_c.get("value"):
+            oai_did_val = str(pw_c["value"]).strip()
         try:
             context.add_cookies([pw_c])
             added += 1
@@ -669,7 +850,12 @@ def inject_session_to_context(context, raw_cookie_str):
                 added += 1
             except Exception:
                 skipped += 1
-    _log(f"🍪 Context session loaded ({added} keys, skipped={skipped})", verbose=True)
+    if did_ck_name and oai_did_val and did_ck_name not in ls_map:
+        ls_map[did_ck_name] = json.dumps(oai_did_val)
+    _ACTIVE_LS_BY_CTX[id(context)] = dict(ls_map)
+    if page is not None and ls_map:
+        _inject_local_storage_on_page(page, ls_map)
+    _log(f"🍪 Context session loaded ({added} keys, skipped={skipped}, ls={len(ls_map)})", verbose=True)
 
 
 def fetch_slot_data(slot_id):
@@ -2125,7 +2311,7 @@ def inspect_quota_and_restore_bonus(page, context, account_idx, slot_id=None):
                 if is_standalone_probe:
                     update_slot_data(slot_id, {"status": "COMPLETED", "result": "BLOCKED", "resetTime": reset_time_npt})
 
-            sync_session_state(context, account_idx)
+            sync_session_state(context, account_idx, page=page)
             note_cd = f"Cooldown confirmed ({reset_time_npt} NPT)" if reset_time_npt else "Cooldown confirmed (0 left)"
             push_run_telemetry(
                 task_id=probe_tid, status="PROBE_COOLDOWN", account_idx=account_idx,
@@ -2178,7 +2364,7 @@ def inspect_quota_and_restore_bonus(page, context, account_idx, slot_id=None):
                 if is_standalone_probe:
                     update_slot_data(slot_id, {"status": "COMPLETED", "result": "BONUS_AWARDED", "newUsage": new_usage})
 
-            sync_session_state(context, account_idx)
+            sync_session_state(context, account_idx, page=page)
             push_run_telemetry(
                 task_id=probe_tid, status="PROBE_BONUS", account_idx=account_idx,
                 duration_sec=time.time() - probe_t0, is_probe=True, source_task_id=src_tid,
@@ -2300,8 +2486,8 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
                 "switchReason": switch_reason
             })
             try:
-                page.context.clear_cookies()
-                inject_session_to_context(page.context, new_cookie)
+                page = _hotswap_prepare_clean_page(page.context, page)
+                inject_session_to_context(page.context, new_cookie, page=page)
                 page.goto(_CFG["t_url"], wait_until="domcontentloaded", timeout=45000)
                 time.sleep(1.0)
                 for btn_text in _CFG.get("popups", []):
@@ -2329,7 +2515,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
             update_slot_data(slot_id, {"status": "FAILED"})
             return False
 
-    sync_session_state(page.context, current_acc_idx)
+    sync_session_state(page.context, current_acc_idx, page=page)
 
     photo_uploaded = False
     if not temp_img_path or not os.path.exists(temp_img_path):
@@ -2383,6 +2569,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
                     report_system_drift(["DOM missing in render job: sel_file_nc/sel_file"], source="render_job")
                 err = f"TRANSIENT_TIMEOUT: File input attach timed out ({_safe_err(e)})"
                 print(f"❌ {err}")
+                sync_session_state(page.context, current_acc_idx, page=page)
                 update_task_result(slot_id, "FAILED", error=err, account_idx=current_acc_idx)
                 update_slot_data(slot_id, {"status": "FAILED"})
                 return False
@@ -2404,6 +2591,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
     if not attached_ok:
         err = "TRANSIENT_TIMEOUT: Media attachment confirmation timed out"
         print(f"❌ {err}")
+        sync_session_state(page.context, current_acc_idx, page=page)
         update_task_result(slot_id, "FAILED", error=err, account_idx=current_acc_idx)
         update_slot_data(slot_id, {"status": "FAILED"})
         return False
@@ -2579,7 +2767,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
             slot_patch["switchedFrom"] = switched_from
             slot_patch["switchReason"] = switch_reason or "Redirected"
         update_slot_data(slot_id, slot_patch)
-        sync_session_state(page.context, current_acc_idx)
+        sync_session_state(page.context, current_acc_idx, page=page)
 
         new_usage = 0
         try:
@@ -2651,8 +2839,8 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
                     "switchReason": switch_reason
                 })
                 try:
-                    page.context.clear_cookies()
-                    inject_session_to_context(page.context, new_cookie)
+                    page = _hotswap_prepare_clean_page(page.context, page)
+                    inject_session_to_context(page.context, new_cookie, page=page)
                     page.goto(_CFG["t_url"], wait_until="domcontentloaded", timeout=45000)
                     time.sleep(1.0)
                     for btn_text in _CFG.get("popups", []):
@@ -2686,6 +2874,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
         else:
             err = f"TRANSIENT_TIMEOUT: Output element not detected within 90s"
             _report_runner_runtime_health("infra_fail", current_acc_idx, err)
+            sync_session_state(page.context, current_acc_idx, page=page)
         print(f"❌ {err}")
         update_task_result(slot_id, "FAILED", error=err, account_idx=current_acc_idx)
         update_slot_data(slot_id, {"status": "FAILED"})
@@ -2878,8 +3067,8 @@ def process_runner_task(slot_id):
         context = _launch_stealth_context(p, user_data_dir)
         browser = context  # persistent context manages full browser lifecycle
 
-        inject_session_to_context(context, raw_cookie)
         page = context.pages[0] if context.pages else context.new_page()
+        inject_session_to_context(context, raw_cookie, page=page)
         shot_guard = {"done": False}
         _pw_stack.callback(lambda: _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard))
 
@@ -2899,16 +3088,16 @@ def process_runner_task(slot_id):
         pre_state, auth_err = _navigate_and_check_preflight(gate_wait_sec=12.0)
         switched_from = None
         switch_reason = None
-        if pre_state == "EXPIRED":
+        if pre_state == "EXPIRED" and not _has_session_auth_token(raw_cookie):
             try:
                 pool_accs = get_decrypted_pool()
                 baseline_cookie = _get_baseline_session_blob(pool_accs[account_idx]) if account_idx < len(pool_accs) else ""
             except Exception:
                 baseline_cookie = ""
             if baseline_cookie and not _session_blobs_equal(raw_cookie, baseline_cookie):
-                _log(f"⚠️ Account #{account_idx + 1} fresh token rejected; retrying pool baseline...", verbose=True)
-                context.clear_cookies()
-                inject_session_to_context(context, baseline_cookie)
+                _log(f"⚠️ Account #{account_idx + 1} fresh token missing/corrupt; retrying pool baseline...", verbose=True)
+                page = _hotswap_prepare_clean_page(context, page)
+                inject_session_to_context(context, baseline_cookie, page=page)
                 pre_state, auth_err = _navigate_and_check_preflight(gate_wait_sec=12.0)
                 if pre_state == "OK":
                     _log(f"✅ Account #{account_idx + 1} recovered with baseline cookie.", verbose=True)
@@ -2951,8 +3140,8 @@ def process_runner_task(slot_id):
                     "switchedFrom": switched_from,
                     "switchReason": switch_reason
                 })
-                context.clear_cookies()
-                inject_session_to_context(context, new_cookie)
+                page = _hotswap_prepare_clean_page(context, page)
+                inject_session_to_context(context, new_cookie, page=page)
                 pre_state2, auth_err2 = _navigate_and_check_preflight(gate_wait_sec=12.0)
                 if pre_state2 != "OK":
                     if pre_state2 == "GATE_BLOCKED":
@@ -2980,6 +3169,8 @@ def process_runner_task(slot_id):
             shot_guard["done"] = True
             _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard)
             return
+
+        sync_session_state(context, account_idx, page=page)
 
         try:
             for btn_text in _CFG.get("popups", []):
@@ -3116,8 +3307,8 @@ def process_runner_task(slot_id):
                         "switchReason": switch_reason
                     })
                     try:
-                        context.clear_cookies()
-                        inject_session_to_context(context, new_cookie)
+                        page = _hotswap_prepare_clean_page(context, page)
+                        inject_session_to_context(context, new_cookie, page=page)
                         page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
                         time.sleep(1.0)
                         for btn_text in _CFG.get("popups", []):
@@ -3128,6 +3319,7 @@ def process_runner_task(slot_id):
                         if swap_cf:
                             raise RuntimeError(f"GATE_CHALLENGE_BLOCKED ({swap_cf})")
                         page.locator(_CFG["sel_comp"]).first.wait_for(state="visible", timeout=20000)
+                        sync_session_state(context, new_idx, page=page)
                         swapped_ok = True
                         print(f"✅ Standby Hot-Swap succeeded: Account #{new_idx + 1} ready")
                     except Exception as e_sw:
@@ -3344,7 +3536,16 @@ def _close_browser_with_shot(page, browser, task_id, account_idx, shot_guard):
     """Guarantees at most one final frame upload per run right before closing browser."""
     if not shot_guard.get("done"):
         shot_guard["done"] = True
-        capture_and_upload_final_screenshot(page, task_id, account_idx=account_idx)
+        target_page = page
+        try:
+            if (target_page is None or target_page.is_closed()) and browser is not None and getattr(browser, "pages", None):
+                for cand_p in reversed(browser.pages):
+                    if not cand_p.is_closed():
+                        target_page = cand_p
+                        break
+        except Exception:
+            pass
+        capture_and_upload_final_screenshot(target_page, task_id, account_idx=account_idx)
     try:
         browser.close()
     except Exception:
@@ -3537,7 +3738,8 @@ def cleanup_stale_tasks(max_age_hours=12):
 
 
 def run_scheduled_maintenance():
-    """Nightly keep-alive, expiry verification, selector check, and daily quota reset."""
+    """Nightly keep-alive (rate-safe staggered subset), expiry verification, selector check, and daily quota reset."""
+    import random
     sync_playwright = _load_sync_playwright()
 
     now_local = datetime.now(_STUDIO_TZ).strftime("%I:%M %p, %d %b %Y")
@@ -3547,15 +3749,58 @@ def run_scheduled_maintenance():
     print(f"⏰ Time: {now_local}")
     print(f"==================================================")
 
-    dispatch_admin_alert(
-        f"🌙 *{brand} - NIGHTLY MAINTENANCE STARTED*\n"
-        f"⏰ *Time:* {now_local}\n"
-        f"⏳ Inspecting all pool accounts sequentially..."
-    )
-
     accounts = get_decrypted_pool()
     total = len(accounts)
     run_ts = int(time.time() * 1000)
+    force_all = str(os.environ.get("MAINT_FORCE_ALL", "0")).strip() == "1"
+    min_age_hours = max(0, int(os.environ.get("MAINT_MIN_AGE_HOURS", "48") or "48"))
+    max_browser_checks = total if force_all else max(0, int(os.environ.get("MAINT_MAX_ACCOUNTS", "3") or "3"))
+
+    init_status_map = {}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"{STORE_STATUS_BASE}.json", headers={"User-Agent": _UA}), timeout=6) as r_is:
+            init_status_map = json.loads(r_is.read().decode("utf-8") or "{}")
+            if not isinstance(init_status_map, dict):
+                init_status_map = {}
+    except Exception:
+        init_status_map = {}
+
+    due_candidates = []
+    fresh_skipped_count = 0
+    expired_skipped_count = 0
+    disabled_skipped_count = 0
+    min_age_ms = min_age_hours * 3600 * 1000
+
+    for idx in range(total):
+        st_obj = init_status_map.get(f"acc_{idx}", {}) if isinstance(init_status_map.get(f"acc_{idx}"), dict) else {}
+        if st_obj.get("isDisabled"):
+            disabled_skipped_count += 1
+            continue
+        if not force_all and st_obj.get("isExpired"):
+            expired_skipped_count += 1
+            continue
+        last_sync = max(int(st_obj.get("lastCookieSync") or 0), int(_POOL_TIMESTAMP_MS or 0))
+        if not force_all and min_age_ms > 0 and last_sync > 0 and (run_ts - last_sync) < min_age_ms:
+            fresh_skipped_count += 1
+            continue
+        due_candidates.append((last_sync, idx))
+
+    due_candidates.sort(key=lambda item: (item[0], item[1]))
+    selected_indices = [idx for _, idx in due_candidates[:max_browser_checks]] if max_browser_checks > 0 else []
+    deferred_stale_count = max(0, len(due_candidates) - len(selected_indices))
+
+    print(
+        f"📋 Maintenance Plan: total={total}, due_selected={len(selected_indices)} "
+        f"(fresh<{min_age_hours}h skipped={fresh_skipped_count}, deferred={deferred_stale_count}, "
+        f"already_expired={expired_skipped_count}, disabled={disabled_skipped_count})"
+    )
+
+    dispatch_admin_alert(
+        f"🌙 *{brand} - NIGHTLY MAINTENANCE STARTED*\n"
+        f"⏰ *Time:* {now_local}\n"
+        f"⏳ Checking {len(selected_indices)}/{total} due account(s) (skipping {fresh_skipped_count} fresh <{min_age_hours}h) + resetting daily quota..."
+    )
+
     active_count = 0
     refreshed_count = 0
     expired_count = 0
@@ -3565,7 +3810,8 @@ def run_scheduled_maintenance():
     target_url = _CFG["t_url"]
     session_ep = _CFG["s_ep"]
 
-    with sync_playwright() as p:
+    if selected_indices:
+      with sync_playwright() as p:
         def maintain_single_account(idx, is_retry=False):
             nonlocal active_count, refreshed_count, expired_count, cf_blocked_count, drift_checked
             now_ms = int(time.time() * 1000)
@@ -3608,61 +3854,21 @@ def run_scheduled_maintenance():
                 raw_cookie = get_active_session_blob(idx)
                 acc_profile_dir = tempfile.mkdtemp(prefix=f"studio_maint_a{idx}_")
                 context = _launch_stealth_context(p, acc_profile_dir)
-                inject_session_to_context(context, raw_cookie)
                 page = context.pages[0] if context.pages else context.new_page()
+                inject_session_to_context(context, raw_cookie, page=page)
 
                 tag = f"[{'RETRY ' if is_retry else ''}{idx+1}/{total}]"
                 print(f"{tag} 🔍 Checking Account #{idx+1}...")
 
-                def _verify_live_session():
-                    """Returns (state, detail): 'ACTIVE' | 'EXPIRED' | 'GATE_BLOCKED'."""
+                def _verify_live_session(check_session_api=False):
+                    """Returns (state, detail, payload_opt): 'ACTIVE' | 'EXPIRED' | 'GATE_BLOCKED'."""
                     cf = wait_through_gate_challenge(page, max_wait_sec=15.0)
                     if cf:
-                        return "GATE_BLOCKED", cf
+                        return "GATE_BLOCKED", cf, None
 
                     auth_e = check_auth_expired(page)
                     if auth_e:
-                        return "EXPIRED", auth_e
-
-                    try:
-                        sess_res = page.evaluate("""async (ep) => {
-                            try {
-                                const r = await fetch(ep, { credentials: 'include' });
-                                if (!r.ok) return { _http: r.status };
-                                const ct = (r.headers.get('content-type') || '').toLowerCase();
-                                if (!ct.includes('application/json')) return { _non_json: r.status };
-                                const data = await r.json();
-                                return { _http: r.status, data };
-                            } catch (e) { return { _err: String(e) }; }
-                        }""", session_ep)
-                        if not isinstance(sess_res, dict):
-                            sess_res = {"_eval_err": "NonDictResult"}
-                    except Exception as e_eval:
-                        sess_res = {"_eval_err": type(e_eval).__name__}
-
-                    if "_err" in sess_res or "_eval_err" in sess_res or "_non_json" in sess_res:
-                        late_auth = check_auth_expired(page)
-                        if late_auth:
-                            return "EXPIRED", late_auth
-                        tag_err = sess_res.get("_eval_err") or sess_res.get("_non_json") or "FetchError"
-                        return "GATE_BLOCKED", f"Transient session check error ({tag_err})"
-
-                    http_code = sess_res.get("_http")
-                    if http_code == 401:
-                        return "EXPIRED", "HTTP 401 unauthorized session"
-                    if http_code != 200:
-                        late_auth = check_auth_expired(page)
-                        if late_auth:
-                            return "EXPIRED", late_auth
-                        return "GATE_BLOCKED", f"Transient HTTP {http_code} on session check"
-
-                    payload = sess_res.get("data")
-                    has_user = isinstance(payload, dict) and (bool(payload.get("user")) or bool(payload.get("accessToken")))
-                    if not has_user:
-                        late_cf = detect_gate_challenge(page)
-                        if late_cf:
-                            return "GATE_BLOCKED", late_cf
-                        return "EXPIRED", "HTTP 200 empty auth session payload"
+                        return "EXPIRED", auth_e, None
 
                     try:
                         comp = page.locator(_CFG["sel_comp"]).first
@@ -3670,41 +3876,47 @@ def run_scheduled_maintenance():
                     except Exception:
                         late_cf = detect_gate_challenge(page)
                         if late_cf:
-                            return "GATE_BLOCKED", late_cf
+                            return "GATE_BLOCKED", late_cf, None
                         late_auth = check_auth_expired(page)
                         if late_auth:
-                            return "EXPIRED", late_auth
+                            return "EXPIRED", late_auth, None
+                        return "GATE_BLOCKED", "Input surface timeout during maintenance check", None
+
+                    payload = None
+                    if check_session_api:
+                        try:
+                            sess_res = page.evaluate("""async (ep) => {
+                                try {
+                                    const r = await fetch(ep, { credentials: 'include' });
+                                    if (!r.ok) return { _http: r.status };
+                                    const ct = (r.headers.get('content-type') || '').toLowerCase();
+                                    if (!ct.includes('application/json')) return { _non_json: r.status };
+                                    const data = await r.json();
+                                    return { _http: r.status, data };
+                                } catch (e) { return { _err: String(e) }; }
+                            }""", session_ep)
+                            if isinstance(sess_res, dict):
+                                if sess_res.get("_http") == 401:
+                                    return "EXPIRED", "HTTP 401 unauthorized session", None
+                                if sess_res.get("_http") == 200:
+                                    payload = sess_res.get("data")
+                        except Exception:
+                            pass
 
                     return "ACTIVE", "Verified session + input ready", payload
 
                 page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
                 time.sleep(2.0)
-                res_tup = _verify_live_session()
-                state, detail = res_tup[0], res_tup[1]
-                sess_payload = res_tup[2] if len(res_tup) > 2 else None
+                state, detail, sess_payload = _verify_live_session(check_session_api=(not drift_checked))
 
                 baseline_cookie = _get_baseline_session_blob(accounts[idx])
-                if state == "EXPIRED" and baseline_cookie and not _session_blobs_equal(raw_cookie, baseline_cookie):
-                    _log(f"⚠️ Account #{idx+1} synced token failed; testing baseline...", verbose=True)
-                    context.clear_cookies()
-                    inject_session_to_context(context, baseline_cookie)
+                if state == "EXPIRED" and not _has_session_auth_token(raw_cookie) and baseline_cookie and not _session_blobs_equal(raw_cookie, baseline_cookie):
+                    _log(f"⚠️ Account #{idx+1} synced token missing/corrupt; testing baseline...", verbose=True)
+                    page = _hotswap_prepare_clean_page(context, page)
+                    inject_session_to_context(context, baseline_cookie, page=page)
                     page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
                     time.sleep(2.0)
-                    res_tup = _verify_live_session()
-                    state, detail = res_tup[0], res_tup[1]
-                    sess_payload = res_tup[2] if len(res_tup) > 2 else None
-
-                if state == "EXPIRED":
-                    _log(f"⚠️ Account #{idx+1} rechecking in 8s...", verbose=True)
-                    time.sleep(8.0)
-                    try:
-                        page.reload(wait_until="domcontentloaded", timeout=30000)
-                        time.sleep(2.0)
-                        res_tup = _verify_live_session()
-                        state, detail = res_tup[0], res_tup[1]
-                        sess_payload = res_tup[2] if len(res_tup) > 2 else None
-                    except Exception as e_re:
-                        detail = f"Reload failed: {_safe_err(e_re)}"
+                    state, detail, sess_payload = _verify_live_session(check_session_api=(not drift_checked))
 
                 if state == "GATE_BLOCKED":
                     print(f"🛡️ Account #{idx+1} [GATE_BLK] ({detail})")
@@ -3758,7 +3970,7 @@ def run_scheduled_maintenance():
                         pass
 
                     time.sleep(1.0)
-                    synced = sync_session_state(context, idx)
+                    synced = sync_session_state(context, idx, page=page)
                     if synced:
                         refreshed_count += 1
 
@@ -3820,17 +4032,19 @@ def run_scheduled_maintenance():
                     shutil.rmtree(acc_profile_dir, ignore_errors=True)
 
         skipped_for_retry = []
-        for idx in range(total):
+        for pos_i, idx in enumerate(selected_indices):
             res = maintain_single_account(idx, is_retry=False)
             if res == "BUSY":
                 skipped_for_retry.append(idx)
-            if idx + 1 < total:
-                time.sleep(2.5)
+            if pos_i + 1 < len(selected_indices):
+                time.sleep(random.uniform(12.0, 22.0))
 
         if skipped_for_retry:
             time.sleep(15.0)
-            for idx in skipped_for_retry:
+            for pos_i, idx in enumerate(skipped_for_retry):
                 maintain_single_account(idx, is_retry=True)
+                if pos_i + 1 < len(skipped_for_retry):
+                    time.sleep(random.uniform(12.0, 22.0))
 
     selector_status_msg = "Selectors verified (v2)"
     if selector_updates:
@@ -3891,7 +4105,7 @@ def run_scheduled_maintenance():
     summary_msg = (
         f"✅ *{brand} - NIGHTLY MAINTENANCE COMPLETED* 🌟\n"
         f"══════════════════════════════\n"
-        f"📊 *Total Accounts Inspected:* {total}\n"
+        f"📊 *Pool Accounts:* {len(selected_indices)}/{total} Checked (Fresh <{min_age_hours}h Skipped: {fresh_skipped_count})\n"
         f"🟢 *Active & Kept-Alive:* {active_count}\n"
         f"🔄 *Tokens Rotated & Synced:* {refreshed_count}\n"
         f"🔴 *Confirmed Expired:* {expired_count}\n"
@@ -3901,10 +4115,10 @@ def run_scheduled_maintenance():
         f"🧹 *Ephemeral Tasks Pruned:* {pruned_tasks}\n"
         f"⏰ *Completion Time:* {end_local}\n"
         f"══════════════════════════════\n"
-        f"🛡️ Sliding session window & pool capacity refreshed."
+        f"🛡️ Safe staggered keep-alive & daily pool capacity refreshed."
     )
     dispatch_admin_alert(summary_msg)
-    print(f"\n📊 Maintenance summary: active={active_count}/{total}, synced={refreshed_count}, expired={expired_count}, gate_skipped={cf_blocked_count}")
+    print(f"\n📊 Maintenance summary: checked={len(selected_indices)}/{total} (fresh_skipped={fresh_skipped_count}), active={active_count}, synced={refreshed_count}, expired={expired_count}, gate_skipped={cf_blocked_count}")
 
 
 if __name__ == "__main__":
