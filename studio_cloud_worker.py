@@ -312,6 +312,142 @@ def dispatch_admin_alert(message):
         return False
 
 
+def _normalize_same_site(raw_val):
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, int):
+        return {0: "None", 1: "Lax", 2: "Strict"}.get(raw_val)
+    s = str(raw_val).strip().lower()
+    if s == "strict":
+        return "Strict"
+    if s == "lax":
+        return "Lax"
+    if s in ("none", "no_restriction"):
+        return "None"
+    return None
+
+
+def _prefer_dot_domain(existing_raw_dom: str, candidate_raw_dom: str, name: str) -> bool:
+    if name.startswith("__Host-"):
+        return False
+    ex = str(existing_raw_dom or "").lower()
+    ca = str(candidate_raw_dom or "").lower()
+    if ca.startswith(".") and not ex.startswith("."):
+        return True
+    if ex.startswith(".") and not ca.startswith("."):
+        return False
+    return True
+
+
+def _build_structured_cookie_jar(raw_cookies, skip_names=None, allowed_domains=None):
+    """Builds a deduplicated, Playwright-ready structured cookie list from live browser cookies."""
+    skip_set = set(skip_names or ())
+    allowed = tuple(allowed_domains or ())
+    primary_host = str(_CFG.get("c_host") or "").strip().lower()
+    dot_dom = f".{primary_host}" if primary_host else ""
+    dot_ck = set(_CFG.get("dot_ck") or ())
+    dedup = {}
+    raw_dom_map = {}
+    has_auth_token = False
+    ck_tok = _CFG.get("ck_tok") or []
+    tok_hint = ck_tok[0] if ck_tok else ""
+
+    for c in (raw_cookies or []):
+        if not isinstance(c, dict):
+            continue
+        domain = str(c.get("domain") or "").strip().lower()
+        name = str(c.get("name") or "").strip()
+        val = str(c.get("value") or "").strip()
+        if not name or not val or name in skip_set:
+            continue
+        if allowed and not any(d in domain for d in allowed):
+            continue
+        if tok_hint and tok_hint in name:
+            has_auth_token = True
+
+        path = str(c.get("path") or "/").strip() or "/"
+        http_only = bool(c.get("httpOnly", c.get("http_only", False)))
+        same_site = _normalize_same_site(c.get("sameSite", c.get("same_site")))
+        secure = bool(c.get("secure", True))
+        if name.startswith("__Secure-") or name.startswith("__Host-") or same_site == "None":
+            secure = True
+
+        if name.startswith("__Host-"):
+            is_host_only = True
+            dom_out = domain.lstrip(".")
+            path = "/"
+        elif c.get("hostOnly") is True or c.get("host_only") is True:
+            is_host_only = True
+            dom_out = domain.lstrip(".")
+        elif domain.startswith("."):
+            is_host_only = False
+            dom_out = domain
+        elif name in dot_ck and dot_dom and (not domain or (primary_host and primary_host in domain)):
+            is_host_only = False
+            dom_out = dot_dom
+        else:
+            is_host_only = True
+            dom_out = domain
+
+        entry = {
+            "name": name,
+            "value": val,
+            "httpOnly": http_only,
+            "secure": secure,
+        }
+        if is_host_only:
+            host = dom_out.lstrip(".") or primary_host
+            entry["hostOnly"] = True
+            entry["url"] = f"https://{host}" if host else _CFG["t_url"]
+        else:
+            entry["domain"] = dom_out
+            entry["path"] = path
+
+        if same_site:
+            entry["sameSite"] = same_site
+
+        raw_exp = c.get("expires", c.get("expiration_date"))
+        try:
+            exp_num = float(raw_exp) if raw_exp is not None else 0.0
+            if exp_num > 0:
+                entry["expires"] = int(exp_num)
+        except Exception:
+            pass
+
+        host_group = next((d for d in allowed if d in domain), primary_host or "default")
+        key = (name, host_group)
+        if key not in dedup or _prefer_dot_domain(raw_dom_map[key], domain, name):
+            dedup[key] = entry
+            raw_dom_map[key] = domain
+
+    return list(dedup.values()), has_auth_token
+
+
+def _get_baseline_session_blob(acc_obj):
+    if not isinstance(acc_obj, dict):
+        return ""
+    jar = acc_obj.get("cookies")
+    if isinstance(jar, list) and len(jar) > 0:
+        return jar
+    return acc_obj.get("cookie", "")
+
+
+def _session_blobs_equal(blob_a, blob_b) -> bool:
+    def _norm(b):
+        if isinstance(b, list):
+            return json.dumps(b, sort_keys=True, separators=(",", ":"))
+        s = str(b or "").strip()
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    return json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+            except Exception:
+                pass
+        return s
+    return _norm(blob_a) == _norm(blob_b)
+
+
 def sync_session_state(context, account_idx):
     if account_idx is None or context is None:
         return False
@@ -320,31 +456,19 @@ def sync_session_state(context, account_idx):
         if not cookies:
             return False
 
-        has_auth_token = False
-        cookie_map = {}
         skip_cf_ip_cookies = set(_CFG.get("skip_ck", []))
         allowed_domains = tuple(_CFG.get("c_doms", []))
-        primary_host = _CFG.get("c_host", "")
-        ck_tok = _CFG.get("ck_tok") or []
-        tok_hint = ck_tok[0] if ck_tok else ""
-        for c in cookies:
-            domain = str(c.get("domain", "")).lower()
-            name = str(c.get("name", "")).strip()
-            val = str(c.get("value", "")).strip()
-            if not name or not val or name in skip_cf_ip_cookies:
-                continue
-            if any(d in domain for d in allowed_domains):
-                if tok_hint and tok_hint in name:
-                    has_auth_token = True
-                if name not in cookie_map or (primary_host and primary_host in domain):
-                    cookie_map[name] = val
+        jar, has_auth_token = _build_structured_cookie_jar(
+            cookies,
+            skip_names=skip_cf_ip_cookies,
+            allowed_domains=allowed_domains,
+        )
 
-        if not has_auth_token or not cookie_map:
+        if not has_auth_token or not jar:
             return False
 
-        parts = [f"{k}={v}" for k, v in cookie_map.items()]
-        cookie_str = "; ".join(parts)
-        encrypted_b64 = encrypt_data_aes(cookie_str)
+        cookie_blob_json = json.dumps(jar, separators=(",", ":"), ensure_ascii=False)
+        encrypted_b64 = encrypt_data_aes(cookie_blob_json)
         now_ms = int(time.time() * 1000)
 
         secret_url = f"{STORE_SECRETS_BASE}/acc_{account_idx}.json"
@@ -370,7 +494,7 @@ def sync_session_state(context, account_idx):
                     urllib.request.urlopen(status_sync_req, timeout=5)
                 except Exception as e_st:
                     _log(f"⚠️ Sync timestamp notice for Account #{int(account_idx)+1}: {_safe_err(e_st)}", verbose=True)
-                _log(f"🔄 Account #{int(account_idx)+1}: Rotated session token synced ({len(parts)} keys)", verbose=True)
+                _log(f"🔄 Account #{int(account_idx)+1}: Rotated structured session jar synced ({len(jar)} cookies)", verbose=True)
                 return True
     except Exception as e:
         _log(f"⚠️ Session sync notice for Account #{int(account_idx)+1}: {_safe_err(e)}", verbose=True)
@@ -380,7 +504,7 @@ def sync_session_state(context, account_idx):
 def get_active_session_blob(account_idx=None):
     accounts = get_decrypted_pool()
     if account_idx is None:
-        return accounts[0].get("cookie", "")
+        return _get_baseline_session_blob(accounts[0])
 
     try:
         idx = int(account_idx) % len(accounts)
@@ -408,38 +532,138 @@ def get_active_session_blob(account_idx=None):
             _log(f"ℹ️ Account #{idx + 1} session fallback ({label}): {_safe_err(e_fresh)}", verbose=True)
 
     _log(f"🎯 Account #{idx + 1} [Pool Baseline]", verbose=True)
-    return accounts[idx].get("cookie", "")
+    return _get_baseline_session_blob(accounts[idx])
+
+
+def _parse_cookie_items_for_playwright(raw_session_blob):
+    """Normalizes structured JSON/list cookies OR legacy flat 'k=v; ...' strings for Playwright add_cookies()."""
+    target_url = _CFG["t_url"]
+    skip_cf_ip_cookies = set(_CFG.get("skip_ck", []))
+    parsed_list = None
+
+    if isinstance(raw_session_blob, list):
+        parsed_list = raw_session_blob
+    elif isinstance(raw_session_blob, str):
+        s = raw_session_blob.strip()
+        if s.startswith("["):
+            try:
+                cand = json.loads(s)
+                if isinstance(cand, list):
+                    parsed_list = cand
+            except Exception:
+                parsed_list = None
+
+    primary_host = str(_CFG.get("c_host") or "").strip().lower()
+    dot_dom = f".{primary_host}" if primary_host else ""
+    dot_ck = set(_CFG.get("dot_ck") or ())
+    ss_lax_ck = tuple(_CFG.get("ss_lax_ck") or ())
+    ss_none_ck = set(_CFG.get("ss_none_ck") or ())
+
+    out = []
+    if parsed_list is not None:
+        for item in parsed_list:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            val = str(item.get("value") or "").strip()
+            if not name or not val or name in skip_cf_ip_cookies:
+                continue
+
+            dom = str(item.get("domain") or "").strip().lower()
+            path = str(item.get("path") or "/").strip() or "/"
+            http_only = bool(item.get("httpOnly", item.get("http_only", False)))
+            same_site = _normalize_same_site(item.get("sameSite", item.get("same_site")))
+            secure = bool(item.get("secure", True))
+            if name.startswith("__Secure-") or name.startswith("__Host-") or same_site == "None":
+                secure = True
+
+            is_host_only = bool(item.get("hostOnly") or name.startswith("__Host-") or (not dom and item.get("url")))
+            if not is_host_only and not dom:
+                is_host_only = not (name in dot_ck and dot_dom)
+                if not is_host_only:
+                    dom = dot_dom
+
+            pw_c = {
+                "name": name,
+                "value": val,
+                "httpOnly": http_only,
+                "secure": secure,
+            }
+            if is_host_only:
+                raw_url = str(item.get("url") or "").strip()
+                pw_c["url"] = raw_url if raw_url.startswith("https://") else target_url
+            else:
+                pw_c["domain"] = dom if dom.startswith(".") or "." in dom else f".{dom}"
+                pw_c["path"] = path
+
+            if same_site:
+                pw_c["sameSite"] = same_site
+
+            raw_exp = item.get("expires", item.get("expiration_date"))
+            try:
+                exp_num = float(raw_exp) if raw_exp is not None else 0.0
+                if exp_num > 0:
+                    pw_c["expires"] = int(exp_num)
+            except Exception:
+                pass
+            out.append(pw_c)
+        return out
+
+    # Legacy flat 'k=v; k2=v2' string (e.g., Admin UI manual cookie paste)
+    for seg in str(raw_session_blob or "").split(";"):
+        seg = seg.strip()
+        if not seg or "=" not in seg:
+            continue
+        k, v = seg.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if not k or not v or k in skip_cf_ip_cookies:
+            continue
+        if k in dot_ck and dot_dom and not k.startswith("__Host-"):
+            pw_c = {
+                "name": k,
+                "value": v,
+                "domain": dot_dom,
+                "path": "/",
+                "secure": True,
+            }
+            if k in ss_none_ck:
+                pw_c["sameSite"] = "None"
+            elif any(tok in k for tok in ss_lax_ck):
+                pw_c["sameSite"] = "Lax"
+            out.append(pw_c)
+        else:
+            out.append({
+                "name": k,
+                "value": v,
+                "url": target_url,
+                "secure": True,
+            })
+    return out
 
 
 def inject_session_to_context(context, raw_cookie_str):
     added = 0
     skipped = 0
-    target_url = _CFG["t_url"]
-    cookie_host = _CFG["c_host"]
-    for item in raw_cookie_str.split(";"):
-        item = item.strip()
-        if not item or "=" not in item:
-            continue
-        k, v = item.split("=", 1)
-        k = k.strip()
-        v = v.strip()
+    pw_cookies = _parse_cookie_items_for_playwright(raw_cookie_str)
+    for pw_c in pw_cookies:
         try:
-            context.add_cookies([{
-                "name": k,
-                "value": v,
-                "url": target_url,
-                "secure": True
-            }])
+            context.add_cookies([pw_c])
             added += 1
         except Exception:
+            # Retry cleanly without optional sameSite/expires, strictly preserving url vs domain+path
+            minimal = {
+                "name": pw_c["name"],
+                "value": pw_c["value"],
+                "secure": pw_c.get("secure", True),
+            }
+            if "url" in pw_c:
+                minimal["url"] = pw_c["url"]
+            else:
+                minimal["domain"] = pw_c["domain"]
+                minimal["path"] = pw_c.get("path", "/")
             try:
-                context.add_cookies([{
-                    "name": k,
-                    "value": v,
-                    "domain": cookie_host,
-                    "path": "/",
-                    "secure": True
-                }])
+                context.add_cookies([minimal])
                 added += 1
             except Exception:
                 skipped += 1
@@ -2012,28 +2236,34 @@ def process_runner_task(slot_id):
         shot_guard = {"done": False}
         _pw_stack.callback(lambda: _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard))
 
+        def _navigate_and_check_preflight(gate_wait_sec=12.0):
+            page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+            gate_err = wait_through_gate_challenge(page, max_wait_sec=gate_wait_sec)
+            if gate_err:
+                return "GATE_BLOCKED", gate_err
+            time.sleep(1.0)
+            auth_e = check_auth_expired(page)
+            if auth_e:
+                return "EXPIRED", auth_e
+            return "OK", None
+
         mode_desc = "PROBE" if is_quota_probe else ("STANDBY" if is_prewarm else "DIRECT")
         print(f"🌍 [BOOT] Target init ({mode_desc})...")
-        page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
-
-        time.sleep(1.5)
-        auth_err = check_auth_expired(page)
+        pre_state, auth_err = _navigate_and_check_preflight(gate_wait_sec=12.0)
         switched_from = None
         switch_reason = None
-        if auth_err:
+        if pre_state == "EXPIRED":
             try:
                 pool_accs = get_decrypted_pool()
-                baseline_cookie = pool_accs[account_idx].get("cookie", "") if account_idx < len(pool_accs) else ""
+                baseline_cookie = _get_baseline_session_blob(pool_accs[account_idx]) if account_idx < len(pool_accs) else ""
             except Exception:
                 baseline_cookie = ""
-            if raw_cookie != baseline_cookie and baseline_cookie:
+            if baseline_cookie and not _session_blobs_equal(raw_cookie, baseline_cookie):
                 _log(f"⚠️ Account #{account_idx + 1} fresh token rejected; retrying pool baseline...", verbose=True)
                 context.clear_cookies()
                 inject_session_to_context(context, baseline_cookie)
-                page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
-                time.sleep(1.5)
-                auth_err = check_auth_expired(page)
-                if not auth_err:
+                pre_state, auth_err = _navigate_and_check_preflight(gate_wait_sec=12.0)
+                if pre_state == "OK":
                     _log(f"✅ Account #{account_idx + 1} recovered with baseline cookie.", verbose=True)
                     try:
                         urllib.request.urlopen(urllib.request.Request(
@@ -2047,12 +2277,16 @@ def process_runner_task(slot_id):
                     except Exception:
                         pass
 
-        if auth_err:
-            print(f"⚠️ Pre-flight auth expired on Account #{account_idx + 1}: {auth_err}")
-            mark_account_expired(account_idx)
-            atomic_unlock_account(account_idx, slot_id)
+        if pre_state in ("EXPIRED", "GATE_BLOCKED"):
+            if pre_state == "GATE_BLOCKED":
+                print(f"🛡️ Pre-flight bot gate active on Account #{account_idx + 1}: {auth_err} (preserving session)")
+            else:
+                print(f"⚠️ Pre-flight auth expired on Account #{account_idx + 1}: {auth_err}")
+                mark_account_expired(account_idx)
+            atomic_unlock_account(account_idx, slot_id, soft_block=(pre_state == "GATE_BLOCKED"))
             if is_quota_probe:
-                update_slot_data(slot_id, {"status": "FAILED", "error": f"Session Expired: {auth_err}"})
+                err_prefix = "Gate Blocked" if pre_state == "GATE_BLOCKED" else "Session Expired"
+                update_slot_data(slot_id, {"status": "FAILED", "error": f"{err_prefix}: {auth_err}"})
                 return
 
             old_idx = account_idx
@@ -2060,7 +2294,7 @@ def process_runner_task(slot_id):
             new_idx, new_cookie = find_and_lock_next_account(slot_id, exclude_indices=[account_idx], device_id=device_id)
             if new_idx is not None and new_cookie:
                 switched_from = old_idx
-                switch_reason = "Redirected"
+                switch_reason = "Gate Challenge" if pre_state == "GATE_BLOCKED" else "Redirected"
                 account_idx = new_idx
                 task_ctx.active_idx = new_idx
                 _CURRENT_TASK_META["accountIndex"] = new_idx
@@ -2072,14 +2306,16 @@ def process_runner_task(slot_id):
                 })
                 context.clear_cookies()
                 inject_session_to_context(context, new_cookie)
-                page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
-                time.sleep(1.5)
-                auth_err2 = check_auth_expired(page)
-                if auth_err2:
-                    print(f"❌ Fallback Account #{account_idx + 1} expired: {auth_err2}")
-                    mark_account_expired(account_idx)
-                    atomic_unlock_account(account_idx, slot_id)
-                    update_task_result(slot_id, "FAILED", error="All available accounts expired")
+                pre_state2, auth_err2 = _navigate_and_check_preflight(gate_wait_sec=12.0)
+                if pre_state2 != "OK":
+                    if pre_state2 == "GATE_BLOCKED":
+                        print(f"🛡️ Fallback Account #{account_idx + 1} blocked by gate: {auth_err2} (preserving session)")
+                    else:
+                        print(f"❌ Fallback Account #{account_idx + 1} expired: {auth_err2}")
+                        mark_account_expired(account_idx)
+                    atomic_unlock_account(account_idx, slot_id, soft_block=(pre_state2 == "GATE_BLOCKED"))
+                    fail_msg = "All available accounts blocked by gate challenge" if pre_state2 == "GATE_BLOCKED" else "All available accounts expired"
+                    update_task_result(slot_id, "FAILED", error=fail_msg)
                     update_slot_data(slot_id, {"status": "FAILED"})
                     _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard)
                     return
@@ -2792,8 +3028,8 @@ def run_scheduled_maintenance():
                 time.sleep(2.0)
                 state, detail = _verify_live_session()
 
-                baseline_cookie = accounts[idx].get("cookie", "")
-                if state == "EXPIRED" and baseline_cookie and raw_cookie != baseline_cookie:
+                baseline_cookie = _get_baseline_session_blob(accounts[idx])
+                if state == "EXPIRED" and baseline_cookie and not _session_blobs_equal(raw_cookie, baseline_cookie):
                     _log(f"⚠️ Account #{idx+1} synced token failed; testing baseline...", verbose=True)
                     context.clear_cookies()
                     inject_session_to_context(context, baseline_cookie)
