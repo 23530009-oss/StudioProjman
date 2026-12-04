@@ -254,9 +254,9 @@ def dispatch_admin_alert(message):
                     msg_up = str(message or "").upper()
                     if "MAINTENANCE" in msg_up and alerts_cfg.get("maintenance", True) is False:
                         return False
-                    if ("SYSTEM DRIFT" in msg_up or "DRIFT DETECTED" in msg_up) and alerts_cfg.get("systemDrift", True) is False:
+                    if ("SYSTEM DRIFT" in msg_up or "DRIFT DETECTED" in msg_up or "AUTO-FROZEN" in msg_up) and alerts_cfg.get("systemDrift", True) is False:
                         return False
-                    if ("SESSION EXPIRED" in msg_up or "COOLDOWN CONFIRMED" in msg_up) and alerts_cfg.get("expiredAccount", True) is False:
+                    if ("SESSION EXPIRED" in msg_up or "COOLDOWN CONFIRMED" in msg_up or "HARVEST" in msg_up) and alerts_cfg.get("expiredAccount", True) is False:
                         return False
                     if "BONUS QUOTA" in msg_up and alerts_cfg.get("otherAlerts", True) is False:
                         return False
@@ -1026,7 +1026,7 @@ def mark_account_expired(account_idx):
         expire_url = f"{STORE_STATUS_BASE}/acc_{account_idx}.json"
         req = urllib.request.Request(
             expire_url,
-            data=json.dumps({"isExpired": True, "isBusy": False, "bookedBy": "", "bookedUntil": 0, "freshCookie": None, "lastCookieSync": 0}).encode("utf-8"),
+            data=json.dumps({"isExpired": True, "isBusy": False, "bookedBy": "", "bookedUntil": 0, "activeRunnerRepo": "", "freshCookie": None, "lastCookieSync": 0}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="PATCH"
         )
@@ -1045,17 +1045,256 @@ def mark_account_expired(account_idx):
         acc_num = f"#{int(account_idx)+1}"
         now_str = datetime.now(_STUDIO_TZ).strftime("%I:%M %p, %d %b %Y")
         brand = _CFG.get("brand", "STUDIO")
-        dispatch_admin_alert(
-            f"🔴 *{brand} - SESSION EXPIRED ALERT!* ⚠️\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"👤 *Account:* {acc_num} (`acc_{account_idx}`)\n"
-            f"☁️ *Detected By:* Cloud Runner\n"
-            f"🕒 *Time:* {now_str}\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🛠️ *Action Required:* Please refresh this account's session on your PC Hub!"
-        )
+        sent_consolidated = _evaluate_smart_harvester_alert(account_idx)
+        if not sent_consolidated:
+            dispatch_admin_alert(
+                f"🔴 *{brand} - SESSION EXPIRED ALERT!* ⚠️\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"👤 *Account:* {acc_num} (`acc_{account_idx}`)\n"
+                f"☁️ *Detected By:* Cloud Runner\n"
+                f"🕒 *Time:* {now_str}\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"🛠️ *Action Required:* Please refresh this account's session on your PC Hub!"
+            )
     except Exception as ex:
         print(f"Failed to mark expired: {_safe_err(ex)}")
+
+
+def _evaluate_smart_harvester_alert(newly_expired_idx):
+    """Consolidated Harvester trigger alert (2+ expired or >=10% or 3-in-15m wave; zero spam)."""
+    try:
+        now_ms = int(time.time() * 1000)
+        today_str = get_studio_day_string()
+        with urllib.request.urlopen(urllib.request.Request(f"{STORE_STATUS_BASE}.json", headers={"User-Agent": _UA}), timeout=6) as r:
+            s_data = json.loads(r.read().decode("utf-8")) or {}
+        if not isinstance(s_data, dict):
+            return False
+
+        max_img = int(s_data.get("maxImagesPerAccount") or s_data.get("max_images_per_account") or 3)
+        expired_nums = []
+        total_enabled = 0
+        ready_cnt = 0
+        rem_photos = 0
+
+        for k, v in sorted(s_data.items()):
+            if not str(k).startswith("acc_") or not isinstance(v, dict):
+                continue
+            if v.get("isDisabled"):
+                continue
+            total_enabled += 1
+            idx_s = str(k)[4:]
+            idx_i = int(idx_s) if idx_s.isdigit() else -1
+            if v.get("isExpired"):
+                if idx_i >= 0:
+                    expired_nums.append((idx_i, f"#{idx_i + 1:02d}"))
+                continue
+            u = int(v.get("usage") or 0) if str(v.get("quotaDay") or "") == today_str else 0
+            rem = max(0, max_img - u)
+            rem_photos += rem
+            if rem > 0 and not v.get("isBusy"):
+                ready_cnt += 1
+
+        expired_nums.sort(key=lambda x: x[0])
+        exp_cnt = len(expired_nums)
+        exp_labels = [x[1] for x in expired_nums]
+        exp_pct = (exp_cnt / max(1, total_enabled)) * 100.0
+
+        # Track 15-minute expiry wave
+        wave_events = []
+        try:
+            with urllib.request.urlopen(urllib.request.Request(_alerts_store_url("expiry_wave.json"), headers={"User-Agent": _UA}), timeout=4) as rw:
+                raw_w = json.loads(rw.read().decode("utf-8") or "[]")
+                if isinstance(raw_w, list):
+                    wave_events = [e for e in raw_w if isinstance(e, dict) and (now_ms - int(e.get("ts") or 0) <= 900_000)]
+        except Exception:
+            wave_events = []
+        wave_events.append({"idx": int(newly_expired_idx), "ts": now_ms})
+        distinct_wave = {int(e["idx"]) for e in wave_events if "idx" in e}
+        try:
+            urllib.request.urlopen(urllib.request.Request(
+                _alerts_store_url("expiry_wave.json"),
+                data=json.dumps(wave_events[-30:]).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="PUT"
+            ), timeout=4)
+        except Exception:
+            pass
+
+        is_wave = len(distinct_wave) >= 3
+        is_critical = is_wave or (exp_cnt >= 2 and (exp_pct >= 25.0 or ready_cnt < 3))
+        is_warning = (not is_critical) and (exp_cnt >= 2 or (total_enabled >= 5 and exp_pct >= 10.0))
+        if not (is_warning or is_critical):
+            return False
+
+        sev = "critical" if is_critical else "warn"
+        list_str = ", ".join(exp_labels[:12]) + (f" (+{exp_cnt - 12} more)" if exp_cnt > 12 else "")
+        cap_total = total_enabled * max_img
+        summary = f"{exp_cnt}/{total_enabled} accounts expired ({list_str}) • Quota left: {rem_photos}/{cap_total}"
+        if is_wave:
+            summary = f"Sudden wave ({len(distinct_wave)} expired in 15m) • " + summary
+
+        alert_obj = {
+            "id": "harvester_needed",
+            "type": "harvester_needed",
+            "severity": sev,
+            "title": f"🌾 Run Harvester {'NOW' if is_critical else 'Soon'} ({exp_cnt} Expired)",
+            "summary": summary,
+            "diffs": [f"Expired Accounts: {list_str}", f"Ready Accounts: {ready_cnt}", f"Remaining Quota: {rem_photos}/{cap_total}"],
+            "expiredCount": exp_cnt,
+            "source": "harvester_watchdog",
+            "createdAt": now_ms,
+            "acknowledged": False,
+        }
+        try:
+            urllib.request.urlopen(urllib.request.Request(
+                _alerts_store_url("active/harvester_needed.json"),
+                data=json.dumps(alert_obj, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="PUT"
+            ), timeout=5)
+        except Exception:
+            pass
+
+        meta = {}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(_alerts_store_url("harvester_alert_meta.json"), headers={"User-Agent": _UA}), timeout=4) as rm:
+                m_val = json.loads(rm.read().decode("utf-8") or "{}")
+                if isinstance(m_val, dict):
+                    meta = m_val
+        except Exception:
+            meta = {}
+
+        last_sent = int(meta.get("lastSentAt") or 0)
+        last_cnt = int(meta.get("lastExpiredCount") or 0)
+        last_sev = str(meta.get("lastSeverity") or "")
+        should_send_wa = (
+            last_sent == 0
+            or (sev == "critical" and last_sev != "critical")
+            or (exp_cnt >= last_cnt + 2)
+            or (now_ms - last_sent >= 7_200_000)
+        )
+        if not should_send_wa:
+            return True
+
+        brand = _CFG.get("brand", "STUDIO")
+        head_icon = "🚨" if is_critical else "⚠️"
+        wave_line = f"🌊 *Alert:* Sudden wave — {len(distinct_wave)} accounts expired in last 15 min!\n" if is_wave else ""
+        dispatch_admin_alert(
+            f"{head_icon} *{brand} - RUN COOKIE HARVESTER {'NOW' if is_critical else 'SOON'}!* 🌾\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🔴 *Expired Accounts ({exp_cnt}/{total_enabled}):* {list_str}\n"
+            f"{wave_line}"
+            f"🟢 *Ready Accounts Left:* {ready_cnt}\n"
+            f"📊 *Remaining Daily Quota:* {rem_photos}/{cap_total} Photos\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🛠️ Run Harvester on your PC Hub to restore expired sessions."
+        )
+        try:
+            urllib.request.urlopen(urllib.request.Request(
+                _alerts_store_url("harvester_alert_meta.json"),
+                data=json.dumps({"lastSentAt": now_ms, "lastExpiredCount": exp_cnt, "lastSeverity": sev}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="PUT"
+            ), timeout=4)
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def _report_runner_runtime_health(kind, account_idx=None, err_detail=""):
+    """Tracks runner infra health; auto-freezes ONLY after 5 consecutive infra fails across >=2 accounts."""
+    repo = str(os.environ.get("GITHUB_REPOSITORY") or "").strip()
+    if not repo:
+        return
+    try:
+        r_key = re.sub(r"[^a-z0-9_-]", "_", repo.lower())
+        url = _alerts_store_url(f"runner_health/{r_key}.json")
+        cur = {}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": _UA}), timeout=4) as r:
+                raw = r.read().decode("utf-8").strip()
+                if raw and raw != "null":
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        cur = parsed
+        except Exception:
+            cur = {}
+
+        now_ms = int(time.time() * 1000)
+        cur["repo"] = repo
+        just_froze = False
+
+        if kind == "ok":
+            cur["lastSuccessAt"] = now_ms
+            if int(cur.get("consecutiveRuntimeFails") or 0) > 0 or int(cur.get("consecutiveApiFails") or 0) > 0:
+                cur["consecutiveRuntimeFails"] = 0
+                cur["consecutiveApiFails"] = 0
+                cur["failedAccounts"] = []
+                cur["lastError"] = ""
+            else:
+                return
+        elif kind == "infra_fail":
+            cur["consecutiveRuntimeFails"] = int(cur.get("consecutiveRuntimeFails") or 0) + 1
+            cur["lastError"] = _safe_err(err_detail)[:180]
+            cur["lastFailAt"] = now_ms
+            f_accs = list(cur.get("failedAccounts") or [])
+            if account_idx is not None:
+                a_tag = f"acc_{int(account_idx)}"
+                if a_tag not in f_accs:
+                    f_accs.append(a_tag)
+            cur["failedAccounts"] = f_accs[-20:]
+            if cur["consecutiveRuntimeFails"] >= 5 and len(cur["failedAccounts"]) >= 2 and not cur.get("frozen"):
+                cur["frozen"] = True
+                cur["frozenAt"] = now_ms
+                cur["freezeReason"] = (
+                    f"{cur['consecutiveRuntimeFails']}x consecutive infra failures across "
+                    f"{len(cur['failedAccounts'])} accounts ({cur['lastError']})"
+                )
+                just_froze = True
+        else:
+            return
+
+        urllib.request.urlopen(urllib.request.Request(
+            url,
+            data=json.dumps(cur, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="PUT"
+        ), timeout=5)
+
+        if just_froze:
+            short_name = repo.split("/")[-1]
+            alert_obj = {
+                "id": f"gh_freeze_{r_key}",
+                "type": "runner_frozen",
+                "severity": "critical",
+                "title": f"❄️ Runner Auto-Frozen: {short_name}",
+                "summary": f"{cur['freezeReason']} — Traffic shifted to healthy runners.",
+                "diffs": [f"Node: {repo}", f"Reason: {cur['freezeReason']}", "Status: Frozen until Admin clicks Resume or Delete"],
+                "repo": repo,
+                "source": "runtime_watchdog",
+                "createdAt": now_ms,
+                "acknowledged": False,
+            }
+            urllib.request.urlopen(urllib.request.Request(
+                _alerts_store_url(f"active/gh_freeze_{r_key}.json"),
+                data=json.dumps(alert_obj, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="PUT"
+            ), timeout=5)
+            brand = _CFG.get("brand", "STUDIO")
+            dispatch_admin_alert(
+                f"❄️ *{brand} - RUNNER NODE AUTO-FROZEN*\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"🐙 *Node:* `{repo}`\n"
+                f"⚠️ *Reason:* {cur['freezeReason']}\n"
+                f"⚡ *Failover:* New jobs auto-routed to other healthy runners.\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"Open Admin Suite to inspect logs and Resume or Delete."
+            )
+    except Exception:
+        pass
 
 
 def get_studio_day_string():
@@ -1177,7 +1416,8 @@ def atomic_unlock_account(account_idx, slot_id, soft_block=False):
         payload = {
             "bookedBy": "",
             "bookedUntil": 0,
-            "isBusy": False
+            "isBusy": False,
+            "activeRunnerRepo": ""
         }
         if soft_block:
             payload["lastBlockedAt"] = int(time.time() * 1000)
@@ -2010,6 +2250,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
     if cf_err:
         err = f"TRANSIENT_TIMEOUT: GATE_CHALLENGE_BLOCKED on Account #{int(current_acc_idx)+1} ({cf_err})"
         print(f"🛡️ {err}")
+        _report_runner_runtime_health("infra_fail", current_acc_idx, err)
         atomic_unlock_account(current_acc_idx, slot_id, soft_block=True)
         task_ctx.record_unlocked(current_acc_idx)
         update_task_result(slot_id, "FAILED", error=err, account_idx=current_acc_idx)
@@ -2028,6 +2269,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
         if cf_err:
             err = f"TRANSIENT_TIMEOUT: GATE_CHALLENGE_BLOCKED on Account #{int(current_acc_idx)+1} ({cf_err})"
             print(f"🛡️ {err}")
+            _report_runner_runtime_health("infra_fail", current_acc_idx, err)
             atomic_unlock_account(current_acc_idx, slot_id, soft_block=True)
             task_ctx.record_unlocked(current_acc_idx)
             update_task_result(slot_id, "FAILED", error=err, account_idx=current_acc_idx)
@@ -2368,6 +2610,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
             _log(f"📊 Usage updated for Account #{int(current_acc_idx)+1} -> {new_usage}", verbose=True)
         except Exception as e_usage:
             _log(f"⚠️ Usage update error: {_safe_err(e_usage)}", verbose=True)
+        _report_runner_runtime_health("ok", current_acc_idx)
         print(f"🎉 Slot {_mask_task(slot_id)} completed successfully in {time.time() - t_start:.2f}s!")
 
         max_images = get_max_images_per_account(default=3)
@@ -2442,6 +2685,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
             err = f"EXPLICIT_AUTH_EXPIRED: Account #{int(current_acc_idx)+1}"
         else:
             err = f"TRANSIENT_TIMEOUT: Output element not detected within 90s"
+            _report_runner_runtime_health("infra_fail", current_acc_idx, err)
         print(f"❌ {err}")
         update_task_result(slot_id, "FAILED", error=err, account_idx=current_acc_idx)
         update_slot_data(slot_id, {"status": "FAILED"})
@@ -2713,6 +2957,8 @@ def process_runner_task(slot_id):
                 if pre_state2 != "OK":
                     if pre_state2 == "GATE_BLOCKED":
                         print(f"🛡️ Fallback Account #{account_idx + 1} blocked by gate: {auth_err2} (preserving session)")
+                        _report_runner_runtime_health("infra_fail", old_idx, f"PREFLIGHT_GATE_BLOCKED: {auth_err}")
+                        _report_runner_runtime_health("infra_fail", account_idx, f"PREFLIGHT_GATE_BLOCKED: {auth_err2}")
                     else:
                         print(f"❌ Fallback Account #{account_idx + 1} expired: {auth_err2}")
                         mark_account_expired(account_idx)
@@ -2803,6 +3049,7 @@ def process_runner_task(slot_id):
                 else:
                     err = f"TRANSIENT_TIMEOUT: GATE_CHALLENGE_BLOCKED on Account #{account_idx + 1}"
                     print(f"🛡️ {err}")
+                    _report_runner_runtime_health("infra_fail", account_idx, err)
                     atomic_unlock_account(account_idx, slot_id, soft_block=True)
                     task_ctx.record_unlocked(account_idx)
                     update_task_result(slot_id, "FAILED", error=err, account_idx=account_idx)
@@ -2834,6 +3081,7 @@ def process_runner_task(slot_id):
                 if late_cf:
                     err = f"TRANSIENT_TIMEOUT: Pre-warm blocked by gate challenge on Account #{account_idx + 1} ({late_cf})"
                     print(f"🛡️ {err}")
+                    _report_runner_runtime_health("infra_fail", account_idx, err)
                     atomic_unlock_account(account_idx, slot_id, soft_block=True)
                     task_ctx.record_unlocked(account_idx)
                     update_task_result(slot_id, "FAILED", error=err, account_idx=account_idx)
@@ -3623,6 +3871,7 @@ def run_scheduled_maintenance():
                 pool_patch[f"acc_{i}/isBusy"] = False
                 pool_patch[f"acc_{i}/bookedBy"] = ""
                 pool_patch[f"acc_{i}/bookedUntil"] = 0
+                pool_patch[f"acc_{i}/activeRunnerRepo"] = ""
         if pool_patch:
             req_rst = urllib.request.Request(
                 f"{STORE_STATUS_BASE}.json",
@@ -3677,6 +3926,7 @@ if __name__ == "__main__":
         except Exception as fatal_e:
             err_msg = f"FATAL_WORKER_CRASH: {_safe_err(fatal_e)}"
             print(f"💥 Unhandled error for {_mask_task(target_task_id)}: {err_msg}")
+            _report_runner_runtime_health("infra_fail", _CURRENT_TASK_META.get("accountIndex"), err_msg)
             try:
                 req_st = urllib.request.Request(f"{STORE_TASKS_BASE}/{target_task_id}/status.json", headers={"User-Agent": _UA})
                 with urllib.request.urlopen(req_st, timeout=4) as r_st:
