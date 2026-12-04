@@ -254,6 +254,8 @@ def dispatch_admin_alert(message):
                     msg_up = str(message or "").upper()
                     if "MAINTENANCE" in msg_up and alerts_cfg.get("maintenance", True) is False:
                         return False
+                    if ("SYSTEM DRIFT" in msg_up or "DRIFT DETECTED" in msg_up) and alerts_cfg.get("systemDrift", True) is False:
+                        return False
                     if ("SESSION EXPIRED" in msg_up or "COOLDOWN CONFIRMED" in msg_up) and alerts_cfg.get("expiredAccount", True) is False:
                         return False
                     if "BONUS QUOTA" in msg_up and alerts_cfg.get("otherAlerts", True) is False:
@@ -1437,6 +1439,353 @@ def wait_through_gate_challenge(page, max_wait_sec=12.0):
     return last_detected
 
 
+def _convert_browser_clock_to_studio_tz(reset_time_str):
+    """Converts browser-local 'HH:MM AM/PM' string into configured studio timezone (_STUDIO_TZ)."""
+    if not reset_time_str or not isinstance(reset_time_str, str):
+        return ""
+    m = re.match(r"^(\d{1,2}):(\d{2})\s*(AM|PM)?$", reset_time_str.strip().upper())
+    if not m:
+        return reset_time_str.strip()
+    hour, minute, ampm = int(m.group(1)), int(m.group(2)), m.group(3)
+    if ampm == "PM" and hour < 12:
+        hour += 12
+    elif ampm == "AM" and hour == 12:
+        hour = 0
+    try:
+        tz_name = str(detect_ip_timezone() or "UTC").strip()
+        if tz_name.upper() in ("UTC", "ETC/UTC", "GMT"):
+            b_tz = timezone.utc
+        else:
+            from zoneinfo import ZoneInfo
+            b_tz = ZoneInfo(tz_name)
+        now_b = datetime.now(b_tz)
+        cand = now_b.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if cand < now_b - timedelta(minutes=5):
+            cand += timedelta(days=1)
+        studio_dt = cand.astimezone(_STUDIO_TZ)
+        return studio_dt.strftime("%I:%M %p").lstrip("0")
+    except Exception:
+        return reset_time_str.strip()
+
+
+def _extract_cookie_schema_snapshot(raw_cookies, skip_names=None, allowed_domains=None, req_cookies=None, tok_prefix=""):
+    """Extracts metadata-only cookie schema (NEVER stores cookie values or tokens)."""
+    skip_set = set(skip_names or ())
+    allowed = tuple(allowed_domains or ())
+    req_list = list(req_cookies or ())
+    entries = {}
+    raw_dom_map = {}
+    session_chunks = 0
+    seen_chunk_names = set()
+
+    for c in (raw_cookies or []):
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "").strip()
+        val = str(c.get("value") or "").strip()
+        dom = str(c.get("domain") or "").strip().lower()
+        if not name or not val or name in skip_set:
+            continue
+        if allowed and dom and not any(d in dom for d in allowed):
+            continue
+
+        is_host_only = bool(c.get("hostOnly") is True or c.get("host_only") is True or name.startswith("__Host-") or not dom.startswith("."))
+        dom_type = "host" if is_host_only else "dot"
+        same_site = _normalize_same_site(c.get("sameSite", c.get("same_site"))) or "Lax"
+        http_only = bool(c.get("httpOnly", c.get("http_only", False)))
+
+        if name not in entries or _prefer_dot_domain(raw_dom_map.get(name, ""), dom, name):
+            entries[name] = {
+                "domainType": dom_type,
+                "sameSite": same_site,
+                "httpOnly": http_only,
+            }
+            raw_dom_map[name] = dom
+
+        if tok_prefix and tok_prefix in name:
+            seen_chunk_names.add(name)
+
+    session_chunks = len(seen_chunk_names)
+    present_names = set(entries.keys())
+    missing_req = []
+    for rq in req_list:
+        if rq in present_names or any(n.startswith(rq) for n in present_names):
+            continue
+        missing_req.append(rq)
+
+    return {
+        "required": req_list,
+        "missingRequired": missing_req,
+        "sessionChunks": session_chunks,
+        "entries": {k: entries[k] for k in sorted(entries.keys())},
+    }
+
+
+def _compute_drift_diffs(baseline: dict, snapshot: dict) -> list:
+    """Compares live Zero-AI metadata snapshot against stored baseline; returns human-readable diff strings."""
+    diffs = []
+    if not isinstance(baseline, dict) or not isinstance(snapshot, dict):
+        return diffs
+
+    base_ck = baseline.get("cookieSchema") if isinstance(baseline.get("cookieSchema"), dict) else {}
+    cur_ck = snapshot.get("cookieSchema") if isinstance(snapshot.get("cookieSchema"), dict) else {}
+
+    for m_ck in (cur_ck.get("missingRequired") or []):
+        diffs.append(f"Cookie missing: {m_ck}")
+
+    base_chunks = int(base_ck.get("sessionChunks") or 0)
+    cur_chunks = int(cur_ck.get("sessionChunks") or 0)
+    if base_chunks > 0 and cur_chunks != base_chunks:
+        diffs.append(f"Cookie sessionChunks changed: {base_chunks} -> {cur_chunks}")
+
+    base_entries = base_ck.get("entries") if isinstance(base_ck.get("entries"), dict) else {}
+    cur_entries = cur_ck.get("entries") if isinstance(cur_ck.get("entries"), dict) else {}
+    tracked = set(cur_ck.get("required") or []) | {k for k in base_entries.keys() if k in cur_entries}
+    for ck_name in sorted(base_entries.keys()):
+        if ck_name not in cur_entries:
+            if any(ck_name.startswith(rq) for rq in (base_ck.get("required") or [])):
+                diffs.append(f"Tracked cookie disappeared: {ck_name}")
+            continue
+        b_e = base_entries[ck_name] or {}
+        c_e = cur_entries[ck_name] or {}
+        if ck_name in tracked and b_e.get("domainType") and c_e.get("domainType") and b_e.get("domainType") != c_e.get("domainType"):
+            diffs.append(f"Cookie {ck_name} domainType changed: {b_e.get('domainType')} -> {c_e.get('domainType')}")
+        if ck_name in tracked and b_e.get("httpOnly") is not None and c_e.get("httpOnly") is not None and bool(b_e.get("httpOnly")) != bool(c_e.get("httpOnly")):
+            diffs.append(f"Cookie {ck_name} httpOnly changed: {b_e.get('httpOnly')} -> {c_e.get('httpOnly')}")
+
+    base_api = set(baseline.get("apiKeys") or [])
+    cur_api = set(snapshot.get("apiKeys") or [])
+    if base_api and cur_api:
+        for ak in sorted(base_api - cur_api):
+            diffs.append(f"Session API key missing: {ak}")
+
+    base_dom = baseline.get("domKeys")
+    cur_dom_map = snapshot.get("domKeys") if isinstance(snapshot.get("domKeys"), dict) else {}
+    if isinstance(base_dom, list):
+        for dk in base_dom:
+            if cur_dom_map and cur_dom_map.get(dk) is False:
+                diffs.append(f"DOM selector missing: {dk}")
+    elif isinstance(base_dom, dict):
+        for dk, was_ok in base_dom.items():
+            if was_ok and cur_dom_map.get(dk) is False:
+                diffs.append(f"DOM selector missing: {dk}")
+
+    return diffs
+
+
+def _alerts_store_url(sub_path: str) -> str:
+    node = str(_CFG.get("n_alerts") or "studio_system_alerts").strip("/")
+    clean_sub = str(sub_path or "").strip("/")
+    return f"{STORE_BASE}/{node}/{clean_sub}" if clean_sub else f"{STORE_BASE}/{node}.json"
+
+
+def _build_drift_snapshot(page, context, session_payload=None) -> dict:
+    raw_cookies = context.cookies() if context else []
+    ck_tok = _CFG.get("ck_tok") or []
+    tok_prefix = ck_tok[0] if ck_tok else ""
+    req_ck = _CFG.get("drift_req_ck") or ([tok_prefix] if tok_prefix else [])
+    cookie_schema = _extract_cookie_schema_snapshot(
+        raw_cookies,
+        skip_names=_CFG.get("skip_ck", []),
+        allowed_domains=_CFG.get("c_doms", []),
+        req_cookies=req_ck,
+        tok_prefix=tok_prefix,
+    )
+
+    req_api_keys = list(_CFG.get("drift_api_keys") or [])
+    if isinstance(session_payload, dict) and session_payload:
+        api_keys = sorted(str(k) for k in session_payload.keys() if (not req_api_keys or k in req_api_keys or k in ("user", "accessToken", "expires")))
+    else:
+        api_keys = []
+
+    dom_status = {}
+    if page is not None:
+        for dk in ("sel_comp", "sel_plus"):
+            sel = _CFG.get(dk, "")
+            try:
+                dom_status[dk] = bool(sel and page.locator(sel).first.count() > 0)
+            except Exception:
+                dom_status[dk] = False
+        try:
+            f_nc = _CFG.get("sel_file_nc", "")
+            f_all = _CFG.get("sel_file", "")
+            has_f = bool((f_nc and page.locator(f_nc).first.count() > 0) or (f_all and page.locator(f_all).first.count() > 0))
+            dom_status["sel_file"] = has_f
+        except Exception:
+            dom_status["sel_file"] = False
+
+        # Probe menu check cleanly (press Escape right after)
+        if dom_status.get("sel_plus"):
+            try:
+                p_btn = page.locator(_CFG["sel_plus"]).first
+                if p_btn.is_visible():
+                    p_btn.click(timeout=3000)
+                    page.wait_for_timeout(600)
+                    for mk in ("sel_probe_item", "i_menu"):
+                        msel = _CFG.get(mk, "")
+                        try:
+                            dom_status[mk] = bool(msel and page.locator(msel).first.count() > 0)
+                        except Exception:
+                            dom_status[mk] = False
+                    try:
+                        page.keyboard.press("Escape")
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+    schema_hash = hashlib.sha256(
+        json.dumps(
+            {"cookieSchema": cookie_schema, "apiKeys": api_keys, "domKeys": dom_status},
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "seededAt": int(time.time() * 1000),
+        "schemaHash": schema_hash,
+        "cookieSchema": cookie_schema,
+        "apiKeys": api_keys,
+        "domKeys": dom_status,
+    }
+
+
+def report_system_drift(diffs: list, source: str = "runtime", snapshot: dict = None):
+    """Persists drift status + deduplicated active alert & sends WhatsApp alert once per unique drift hash."""
+    if not STORE_BASE:
+        return
+    now_ms = int(time.time() * 1000)
+    clean_diffs = [str(d).strip() for d in (diffs or []) if str(d).strip()]
+    is_drift = len(clean_diffs) > 0
+    summary = " | ".join(clean_diffs[:4]) if is_drift else "All cookies, session API & DOM selectors match baseline"
+
+    try:
+        status_payload = {
+            "state": "drift" if is_drift else "healthy",
+            "lastCheckedAt": now_ms,
+            "lastSource": source,
+            "diffCount": len(clean_diffs),
+            "lastSummary": summary,
+        }
+        if isinstance(snapshot, dict):
+            status_payload["lastSnapshot"] = snapshot
+        req_st = urllib.request.Request(
+            _alerts_store_url("status.json"),
+            data=json.dumps(status_payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="PATCH"
+        )
+        urllib.request.urlopen(req_st, timeout=6)
+    except Exception as e_st:
+        _log(f"⚠️ Drift status update error: {_safe_err(e_st)}", verbose=True)
+
+    if not is_drift:
+        return
+
+    drift_hash = hashlib.sha256("|".join(sorted(clean_diffs)).encode("utf-8")).hexdigest()[:12]
+    drift_id = f"drift_{drift_hash}"
+    already_active = False
+    try:
+        req_chk = urllib.request.Request(_alerts_store_url(f"active/{drift_id}.json"), headers={"User-Agent": _UA})
+        with urllib.request.urlopen(req_chk, timeout=5) as r_c:
+            raw_c = r_c.read().decode("utf-8").strip()
+            if raw_c and raw_c != "null":
+                already_active = True
+    except Exception:
+        pass
+
+    if already_active:
+        print(f"ℹ️ [DRIFT] Known active drift {drift_id} already reported; skipping duplicate alert.")
+        return
+
+    alert_obj = {
+        "id": drift_id,
+        "type": "system_drift",
+        "severity": "critical",
+        "title": "Upstream Cookie / DOM Drift Detected",
+        "summary": summary,
+        "diffs": clean_diffs,
+        "source": source,
+        "createdAt": now_ms,
+        "acknowledged": False,
+    }
+    try:
+        req_put = urllib.request.Request(
+            _alerts_store_url(f"active/{drift_id}.json"),
+            data=json.dumps(alert_obj, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="PUT"
+        )
+        urllib.request.urlopen(req_put, timeout=6)
+    except Exception as e_put:
+        _log(f"⚠️ Drift alert save error: {_safe_err(e_put)}", verbose=True)
+
+    brand = _CFG.get("brand", "STUDIO")
+    diff_lines = "\n".join(f"• {d}" for d in clean_diffs[:6])
+    dispatch_admin_alert(
+        f"🚨 *{brand} - SYSTEM DRIFT DETECTED*\n"
+        f"══════════════════════════════\n"
+        f"🛰️ *Source:* {source}\n"
+        f"🔍 *Changes Detected ({len(clean_diffs)}):*\n{diff_lines}\n"
+        f"══════════════════════════════\n"
+        f"Open Admin Suite → Bell 🔔 or Security Audit to review or Accept New Baseline."
+    )
+
+
+def run_zero_ai_drift_check(page, context, session_payload=None, source="nightly_maintenance"):
+    """Runs 0-AI metadata check on cookies, session API keys & DOM selectors against Firebase baseline."""
+    try:
+        snapshot = _build_drift_snapshot(page, context, session_payload=session_payload)
+        baseline = None
+        try:
+            req_b = urllib.request.Request(_alerts_store_url("drift_baseline.json"), headers={"User-Agent": _UA})
+            with urllib.request.urlopen(req_b, timeout=5) as rb:
+                raw_b = rb.read().decode("utf-8").strip()
+                if raw_b and raw_b != "null":
+                    baseline = json.loads(raw_b)
+        except Exception:
+            baseline = None
+
+        if not isinstance(baseline, dict) or not baseline.get("cookieSchema"):
+            # First-time baseline seed if healthy; otherwise emit initial drift diffs
+            ck_ok = len((snapshot.get("cookieSchema") or {}).get("missingRequired") or []) == 0
+            dom_map = snapshot.get("domKeys") or {}
+            dom_ok = all(dom_map.get(k) is True for k in ("sel_comp", "sel_file", "sel_plus") if k in dom_map)
+            req_api = set(_CFG.get("drift_api_keys") or ())
+            api_ok = not req_api or req_api.issubset(set(snapshot.get("apiKeys") or []))
+            if ck_ok and dom_ok and api_ok:
+                try:
+                    req_seed = urllib.request.Request(
+                        _alerts_store_url("drift_baseline.json"),
+                        data=json.dumps(snapshot, ensure_ascii=False).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="PUT"
+                    )
+                    urllib.request.urlopen(req_seed, timeout=6)
+                    print("🧬 [DRIFT] Seeded initial Zero-AI Cookie + DOM baseline in Firebase!")
+                except Exception as e_seed:
+                    _log(f"⚠️ Baseline seed error: {_safe_err(e_seed)}", verbose=True)
+                report_system_drift([], source=source, snapshot=snapshot)
+                return []
+            init_diffs = [f"Cookie missing: {m}" for m in ((snapshot.get("cookieSchema") or {}).get("missingRequired") or [])]
+            init_diffs.extend([f"DOM selector missing: {k}" for k, v in dom_map.items() if v is False])
+            if req_api and not api_ok:
+                init_diffs.extend([f"Session API key missing: {ak}" for ak in sorted(req_api - set(snapshot.get("apiKeys") or []))])
+            report_system_drift(init_diffs, source=source, snapshot=snapshot)
+            return init_diffs
+
+        diffs = _compute_drift_diffs(baseline, snapshot)
+        report_system_drift(diffs, source=source, snapshot=snapshot)
+        if diffs:
+            print(f"🚨 [DRIFT] Detected {len(diffs)} drift diff(s): {diffs}")
+        else:
+            print("🧬 [DRIFT] Zero-AI Watchdog: All cookies, API keys & DOM selectors match baseline.")
+        return diffs
+    except Exception as e_dr:
+        _log(f"⚠️ Drift check error: {_safe_err(e_dr)}", verbose=True)
+        return []
+
+
 def inspect_quota_and_restore_bonus(page, context, account_idx, slot_id=None):
     """Inspects image quota status via composer menu and updates pool state."""
     print(f"🔍 [PROBE] Running quota verification on Account #{account_idx + 1}...")
@@ -1458,6 +1807,7 @@ def inspect_quota_and_restore_bonus(page, context, account_idx, slot_id=None):
         plus_btn = page.locator(_CFG["sel_plus"]).first
         if plus_btn.count() == 0 or not plus_btn.is_visible():
             print(f"⚠️ [PROBE] Action trigger missing for Account #{account_idx + 1}")
+            report_system_drift(["DOM missing in quota probe: sel_plus"], source="quota_probe")
             return False
         plus_btn.click(timeout=5000)
         page.wait_for_timeout(1000)
@@ -1469,16 +1819,22 @@ def inspect_quota_and_restore_bonus(page, context, account_idx, slot_id=None):
 
         if img_elem.count() == 0:
             print(f"⚠️ [PROBE] Target option missing for Account #{account_idx + 1}")
+            report_system_drift(["DOM missing in quota probe: sel_probe_item"], source="quota_probe")
             return False
 
         is_standalone_probe = bool(slot_id and str(slot_id).startswith("probe_acc_"))
-        parent_loc = img_elem.locator("..")
+        anc_sel = str(_CFG.get("probe_anc") or "").strip()
+        parent_loc = img_elem.locator(anc_sel).first if anc_sel else img_elem.locator("..")
+        if not parent_loc or parent_loc.count() == 0:
+            parent_loc = img_elem.locator("..")
         parent_text = parent_loc.inner_text()
         is_item_disabled = False
         try:
             aria_dis = (parent_loc.get_attribute("aria-disabled") or img_elem.get_attribute("aria-disabled") or "").lower()
             data_dis = parent_loc.get_attribute("data-disabled")
-            is_item_disabled = (aria_dis == "true") or (data_dis is not None)
+            if data_dis is None:
+                data_dis = img_elem.get_attribute("data-disabled")
+            is_item_disabled = (aria_dis == "true") or (data_dis is not None and str(data_dis).strip().lower() != "false")
         except Exception:
             pass
         try:
@@ -1488,21 +1844,21 @@ def inspect_quota_and_restore_bonus(page, context, account_idx, slot_id=None):
 
         p_lower = parent_text.lower()
         time_match = re.search(r"(?:until|after)\s+([0-9]{1,2}:[0-9]{2}\s*(?:AM|PM|am|pm)?)", parent_text, re.IGNORECASE)
-        reset_time_str = time_match.group(1).strip() if time_match else ""
+        reset_time_raw = time_match.group(1).strip() if time_match else ""
+        reset_time_npt = _convert_browser_clock_to_studio_tz(reset_time_raw) if reset_time_raw else ""
 
         has_zero = bool(re.search(r"(?<!\d)0\s*(?:images?)?\s*left", p_lower)) or ("0 left" in p_lower) or ("0 images left" in p_lower)
-        probe_words = _CFG.get("probe_words", [])
-        has_limit_phrase = bool(re.search(r"\blimit\b", p_lower)) or any(k in p_lower for k in probe_words)
-        is_locked = is_item_disabled or has_zero or (has_limit_phrase and reset_time_str)
-        print(f"📋 [PROBE] Account #{account_idx + 1} locked={bool(is_locked)} disabled={is_item_disabled} reset={bool(reset_time_str)}")
+        lock_words = _CFG.get("probe_lock_words") or _CFG.get("probe_words", [])
+        is_locked = is_item_disabled or has_zero or bool(reset_time_raw) or any(k in p_lower for k in lock_words)
+        print(f"📋 [PROBE] Account #{account_idx + 1} locked={bool(is_locked)} disabled={is_item_disabled} reset='{reset_time_npt or reset_time_raw}'")
 
         brand = _CFG.get("brand", "STUDIO")
         if is_locked:
-            mark_account_rate_limited(account_idx, reset_time_str or None)
+            mark_account_rate_limited(account_idx, reset_time_npt or None)
             if slot_id:
                 atomic_unlock_account(account_idx, slot_id)
                 if is_standalone_probe:
-                    update_slot_data(slot_id, {"status": "COMPLETED", "result": "BLOCKED", "resetTime": reset_time_str})
+                    update_slot_data(slot_id, {"status": "COMPLETED", "result": "BLOCKED", "resetTime": reset_time_npt})
 
             sync_session_state(context, account_idx)
 
@@ -1511,7 +1867,7 @@ def inspect_quota_and_restore_bonus(page, context, account_idx, slot_id=None):
                 f"══════════════════════════════\n"
                 f"👤 *Account:* #{account_idx + 1}\n"
                 f"🚫 *Status:* Confirmed Rate-Limited (0 left)\n"
-                f"⏰ *Reset Time:* {reset_time_str or 'Auto-Cooldown'}\n"
+                f"⏰ *Reset Time:* {(reset_time_npt + ' NPT') if reset_time_npt else 'Auto-Cooldown'}\n"
                 f"══════════════════════════════\n"
                 f"Next available account will handle upcoming jobs."
             )
@@ -1738,6 +2094,8 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
             file_input.set_input_files(upload_files)
         except Exception as e:
             if upload_attempt == 2:
+                if not detect_gate_challenge(page) and not check_auth_expired(page):
+                    report_system_drift(["DOM missing in render job: sel_file_nc/sel_file"], source="render_job")
                 err = f"TRANSIENT_TIMEOUT: File input attach timed out ({_safe_err(e)})"
                 print(f"❌ {err}")
                 update_task_result(slot_id, "FAILED", error=err, account_idx=current_acc_idx)
@@ -1983,7 +2341,8 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
             old_idx = current_acc_idx
             if is_rate_limit:
                 time_match = re.search(r"(?:after|until|at|around)\s+([0-9]{1,2}:[0-9]{2}\s*(?:AM|PM|am|pm)?)", assistant_text, re.IGNORECASE)
-                reset_time_str = time_match.group(1).strip() if time_match else None
+                reset_time_raw = time_match.group(1).strip() if time_match else None
+                reset_time_str = _convert_browser_clock_to_studio_tz(reset_time_raw) if reset_time_raw else None
                 mark_account_rate_limited(old_idx, reset_time_str)
                 err = f"EXPLICIT_RATE_LIMIT: Account #{int(old_idx)+1}"
             else:
@@ -2031,7 +2390,8 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
 
         if is_rate_limit:
             time_match = re.search(r"(?:after|until|at|around)\s+([0-9]{1,2}:[0-9]{2}\s*(?:AM|PM|am|pm)?)", assistant_text, re.IGNORECASE)
-            reset_time_str = time_match.group(1).strip() if time_match else None
+            reset_time_raw = time_match.group(1).strip() if time_match else None
+            reset_time_str = _convert_browser_clock_to_studio_tz(reset_time_raw) if reset_time_raw else None
             mark_account_rate_limited(current_acc_idx, reset_time_str)
             err = f"EXPLICIT_RATE_LIMIT: Account #{int(current_acc_idx)+1}"
         elif is_auth_expired:
@@ -2909,12 +3269,13 @@ def run_scheduled_maintenance():
     expired_count = 0
     cf_blocked_count = 0
     selector_updates = {}
+    drift_checked = False
     target_url = _CFG["t_url"]
     session_ep = _CFG["s_ep"]
 
     with sync_playwright() as p:
         def maintain_single_account(idx, is_retry=False):
-            nonlocal active_count, refreshed_count, expired_count, cf_blocked_count
+            nonlocal active_count, refreshed_count, expired_count, cf_blocked_count, drift_checked
             now_ms = int(time.time() * 1000)
 
             try:
@@ -3022,11 +3383,13 @@ def run_scheduled_maintenance():
                         if late_auth:
                             return "EXPIRED", late_auth
 
-                    return "ACTIVE", "Verified session + input ready"
+                    return "ACTIVE", "Verified session + input ready", payload
 
                 page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
                 time.sleep(2.0)
-                state, detail = _verify_live_session()
+                res_tup = _verify_live_session()
+                state, detail = res_tup[0], res_tup[1]
+                sess_payload = res_tup[2] if len(res_tup) > 2 else None
 
                 baseline_cookie = _get_baseline_session_blob(accounts[idx])
                 if state == "EXPIRED" and baseline_cookie and not _session_blobs_equal(raw_cookie, baseline_cookie):
@@ -3035,7 +3398,9 @@ def run_scheduled_maintenance():
                     inject_session_to_context(context, baseline_cookie)
                     page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
                     time.sleep(2.0)
-                    state, detail = _verify_live_session()
+                    res_tup = _verify_live_session()
+                    state, detail = res_tup[0], res_tup[1]
+                    sess_payload = res_tup[2] if len(res_tup) > 2 else None
 
                 if state == "EXPIRED":
                     _log(f"⚠️ Account #{idx+1} rechecking in 8s...", verbose=True)
@@ -3043,7 +3408,9 @@ def run_scheduled_maintenance():
                     try:
                         page.reload(wait_until="domcontentloaded", timeout=30000)
                         time.sleep(2.0)
-                        state, detail = _verify_live_session()
+                        res_tup = _verify_live_session()
+                        state, detail = res_tup[0], res_tup[1]
+                        sess_payload = res_tup[2] if len(res_tup) > 2 else None
                     except Exception as e_re:
                         detail = f"Reload failed: {_safe_err(e_re)}"
 
@@ -3102,6 +3469,10 @@ def run_scheduled_maintenance():
                     synced = sync_session_state(context, idx)
                     if synced:
                         refreshed_count += 1
+
+                    if not drift_checked:
+                        drift_checked = True
+                        run_zero_ai_drift_check(page, context, session_payload=sess_payload, source="nightly_maintenance")
 
                     if not selector_updates:
                         try:
