@@ -13,10 +13,49 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  nightly_keepalive:
-    name: Session Keep-Alive & Verification
+  prepare:
+    name: Prepare Maintenance Plan
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 5
+    outputs:
+      run_ts: ${{ steps.plan.outputs.run_ts }}
+      has_accounts: ${{ steps.plan.outputs.has_accounts }}
+      accounts_json: ${{ steps.plan.outputs.accounts_json }}
+      drift_idx: ${{ steps.plan.outputs.drift_idx }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Restore Package Cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-cache-${{ runner.os }}-crypto-v1
+
+      - name: Install Minimal Dependencies
+        run: pip install cryptography
+
+      - name: Reset Quota & Build Isolated Unit Plan
+        id: plan
+        env:
+          MASTER_SALT: ${{ secrets.MASTER_SALT }}
+          WORKER_CFG_ENC: ${{ secrets.WORKER_CFG_ENC }}
+          QUIET_LOGS: "1"
+          MAINT_REASON: ${{ github.event.inputs.reason || 'Automated Scheduled Maintenance' }}
+        run: python3 studio_cloud_worker.py "nightly_prepare"
+
+  maintain_unit:
+    name: Maintain Unit #${{ matrix.acc_idx }}
+    needs: prepare
+    if: needs.prepare.outputs.has_accounts == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        acc_idx: ${{ fromJson(needs.prepare.outputs.accounts_json) }}
 
     steps:
       - name: Checkout Repository
@@ -33,12 +72,42 @@ jobs:
           pip install patchright cryptography
           command -v xvfb-run >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq xvfb)
 
-      - name: Execute Scheduled Maintenance
+      - name: Execute Isolated Session Check
         env:
           MASTER_SALT: ${{ secrets.MASTER_SALT }}
           WORKER_CFG_ENC: ${{ secrets.WORKER_CFG_ENC }}
           QUIET_LOGS: "1"
-          MAINT_REASON: ${{ github.event.inputs.reason || 'Triggered' }}
+          MAINT_RUN_TS: ${{ needs.prepare.outputs.run_ts }}
+          MAINT_ACC_IDX: ${{ matrix.acc_idx }}
+          MAINT_DRIFT_IDX: ${{ needs.prepare.outputs.drift_idx }}
         run: |
-          echo "Starting scheduled maintenance (${MAINT_REASON}) at $(date)"
-          xvfb-run --auto-servernum --server-args="-screen 0 1280x850x24" python3 studio_cloud_worker.py "nightly_maintenance"
+          echo "Running isolated maintenance unit..."
+          xvfb-run --auto-servernum --server-args="-screen 0 1280x850x24" python3 studio_cloud_worker.py "nightly_unit"
+
+  summarize:
+    name: Finalize Maintenance Report
+    needs: [prepare, maintain_unit]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Restore Package Cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-cache-${{ runner.os }}-crypto-v1
+
+      - name: Install Minimal Dependencies
+        run: pip install cryptography
+
+      - name: Aggregate Results & Send Summary
+        env:
+          MASTER_SALT: ${{ secrets.MASTER_SALT }}
+          WORKER_CFG_ENC: ${{ secrets.WORKER_CFG_ENC }}
+          QUIET_LOGS: "1"
+          MAINT_RUN_TS: ${{ needs.prepare.outputs.run_ts }}
+        run: python3 studio_cloud_worker.py "nightly_summarize"
