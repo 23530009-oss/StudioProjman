@@ -3737,326 +3737,8 @@ def cleanup_stale_tasks(max_age_hours=12):
     return deleted_count
 
 
-def run_scheduled_maintenance():
-    """Nightly keep-alive (rate-safe staggered subset), expiry verification, selector check, and daily quota reset."""
-    import random
-    sync_playwright = _load_sync_playwright()
-
-    now_local = datetime.now(_STUDIO_TZ).strftime("%I:%M %p, %d %b %Y")
-    brand = _CFG.get("brand", "STUDIO")
-    print(f"\n==================================================")
-    print(f"🌙 SCHEDULED MAINTENANCE & SESSION SYNC")
-    print(f"⏰ Time: {now_local}")
-    print(f"==================================================")
-
-    accounts = get_decrypted_pool()
-    total = len(accounts)
-    run_ts = int(time.time() * 1000)
-    force_all = str(os.environ.get("MAINT_FORCE_ALL", "0")).strip() == "1"
-    min_age_hours = max(0, int(os.environ.get("MAINT_MIN_AGE_HOURS", "48") or "48"))
-    max_browser_checks = total if force_all else max(0, int(os.environ.get("MAINT_MAX_ACCOUNTS", "3") or "3"))
-
-    init_status_map = {}
-    try:
-        with urllib.request.urlopen(urllib.request.Request(f"{STORE_STATUS_BASE}.json", headers={"User-Agent": _UA}), timeout=6) as r_is:
-            init_status_map = json.loads(r_is.read().decode("utf-8") or "{}")
-            if not isinstance(init_status_map, dict):
-                init_status_map = {}
-    except Exception:
-        init_status_map = {}
-
-    due_candidates = []
-    fresh_skipped_count = 0
-    expired_skipped_count = 0
-    disabled_skipped_count = 0
-    min_age_ms = min_age_hours * 3600 * 1000
-
-    for idx in range(total):
-        st_obj = init_status_map.get(f"acc_{idx}", {}) if isinstance(init_status_map.get(f"acc_{idx}"), dict) else {}
-        if st_obj.get("isDisabled"):
-            disabled_skipped_count += 1
-            continue
-        if not force_all and st_obj.get("isExpired"):
-            expired_skipped_count += 1
-            continue
-        last_sync = max(int(st_obj.get("lastCookieSync") or 0), int(_POOL_TIMESTAMP_MS or 0))
-        if not force_all and min_age_ms > 0 and last_sync > 0 and (run_ts - last_sync) < min_age_ms:
-            fresh_skipped_count += 1
-            continue
-        due_candidates.append((last_sync, idx))
-
-    due_candidates.sort(key=lambda item: (item[0], item[1]))
-    selected_indices = [idx for _, idx in due_candidates[:max_browser_checks]] if max_browser_checks > 0 else []
-    deferred_stale_count = max(0, len(due_candidates) - len(selected_indices))
-
-    print(
-        f"📋 Maintenance Plan: total={total}, due_selected={len(selected_indices)} "
-        f"(fresh<{min_age_hours}h skipped={fresh_skipped_count}, deferred={deferred_stale_count}, "
-        f"already_expired={expired_skipped_count}, disabled={disabled_skipped_count})"
-    )
-
-    dispatch_admin_alert(
-        f"🌙 *{brand} - NIGHTLY MAINTENANCE STARTED*\n"
-        f"⏰ *Time:* {now_local}\n"
-        f"⏳ Checking {len(selected_indices)}/{total} due account(s) (skipping {fresh_skipped_count} fresh <{min_age_hours}h) + resetting daily quota..."
-    )
-
-    active_count = 0
-    refreshed_count = 0
-    expired_count = 0
-    cf_blocked_count = 0
-    selector_updates = {}
-    drift_checked = False
-    target_url = _CFG["t_url"]
-    session_ep = _CFG["s_ep"]
-
-    if selected_indices:
-      with sync_playwright() as p:
-        def maintain_single_account(idx, is_retry=False):
-            nonlocal active_count, refreshed_count, expired_count, cf_blocked_count, drift_checked
-            now_ms = int(time.time() * 1000)
-
-            try:
-                check_url = f"{STORE_STATUS_BASE}/acc_{idx}.json"
-                req_c = urllib.request.Request(check_url, headers={"User-Agent": _UA})
-                with urllib.request.urlopen(req_c, timeout=5) as resp_c:
-                    curr_status = json.loads(resp_c.read().decode("utf-8") or "{}")
-                    booked_until = curr_status.get("bookedUntil", 0)
-                    booked_by = curr_status.get("bookedBy", "")
-                    is_busy = curr_status.get("isBusy", False)
-                    if is_busy or (booked_until > now_ms and booked_by and booked_by != "nightly_maintenance"):
-                        remain_sec = int((booked_until - now_ms) / 1000) if booked_until > now_ms else 0
-                        print(f"⏳ Account #{idx+1} busy ({remain_sec}s lease). Deferring.")
-                        return "BUSY"
-            except Exception as e_check:
-                _log(f"Lock check note on Account #{idx+1}: {_safe_err(e_check)}", verbose=True)
-
-            lock_acquired = False
-            try:
-                lock_url = f"{STORE_STATUS_BASE}/acc_{idx}.json"
-                req_l = urllib.request.Request(
-                    lock_url,
-                    data=json.dumps({"bookedBy": "nightly_maintenance", "bookedUntil": now_ms + 120_000}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="PATCH"
-                )
-                with urllib.request.urlopen(req_l, timeout=5) as resp_l:
-                    lock_acquired = resp_l.status in (200, 204)
-            except Exception:
-                pass
-
-            context = None
-            page = None
-            acc_profile_dir = None
-            acc_start = time.time()
-            maint_tid = f"maint_{run_ts}_a{idx + 1:02d}"
-            try:
-                raw_cookie = get_active_session_blob(idx)
-                acc_profile_dir = tempfile.mkdtemp(prefix=f"studio_maint_a{idx}_")
-                context = _launch_stealth_context(p, acc_profile_dir)
-                page = context.pages[0] if context.pages else context.new_page()
-                inject_session_to_context(context, raw_cookie, page=page)
-
-                tag = f"[{'RETRY ' if is_retry else ''}{idx+1}/{total}]"
-                print(f"{tag} 🔍 Checking Account #{idx+1}...")
-
-                def _verify_live_session(check_session_api=False):
-                    """Returns (state, detail, payload_opt): 'ACTIVE' | 'EXPIRED' | 'GATE_BLOCKED'."""
-                    cf = wait_through_gate_challenge(page, max_wait_sec=15.0)
-                    if cf:
-                        return "GATE_BLOCKED", cf, None
-
-                    auth_e = check_auth_expired(page)
-                    if auth_e:
-                        return "EXPIRED", auth_e, None
-
-                    try:
-                        comp = page.locator(_CFG["sel_comp"]).first
-                        comp.wait_for(state="visible", timeout=15000)
-                    except Exception:
-                        late_cf = detect_gate_challenge(page)
-                        if late_cf:
-                            return "GATE_BLOCKED", late_cf, None
-                        late_auth = check_auth_expired(page)
-                        if late_auth:
-                            return "EXPIRED", late_auth, None
-                        return "GATE_BLOCKED", "Input surface timeout during maintenance check", None
-
-                    payload = None
-                    if check_session_api:
-                        try:
-                            sess_res = page.evaluate("""async (ep) => {
-                                try {
-                                    const r = await fetch(ep, { credentials: 'include' });
-                                    if (!r.ok) return { _http: r.status };
-                                    const ct = (r.headers.get('content-type') || '').toLowerCase();
-                                    if (!ct.includes('application/json')) return { _non_json: r.status };
-                                    const data = await r.json();
-                                    return { _http: r.status, data };
-                                } catch (e) { return { _err: String(e) }; }
-                            }""", session_ep)
-                            if isinstance(sess_res, dict):
-                                if sess_res.get("_http") == 401:
-                                    return "EXPIRED", "HTTP 401 unauthorized session", None
-                                if sess_res.get("_http") == 200:
-                                    payload = sess_res.get("data")
-                        except Exception:
-                            pass
-
-                    return "ACTIVE", "Verified session + input ready", payload
-
-                page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
-                time.sleep(2.0)
-                state, detail, sess_payload = _verify_live_session(check_session_api=(not drift_checked))
-
-                baseline_cookie = _get_baseline_session_blob(accounts[idx])
-                if state == "EXPIRED" and not _has_session_auth_token(raw_cookie) and baseline_cookie and not _session_blobs_equal(raw_cookie, baseline_cookie):
-                    _log(f"⚠️ Account #{idx+1} synced token missing/corrupt; testing baseline...", verbose=True)
-                    page = _hotswap_prepare_clean_page(context, page)
-                    inject_session_to_context(context, baseline_cookie, page=page)
-                    page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
-                    time.sleep(2.0)
-                    state, detail, sess_payload = _verify_live_session(check_session_api=(not drift_checked))
-
-                if state == "GATE_BLOCKED":
-                    print(f"🛡️ Account #{idx+1} [GATE_BLK] ({detail})")
-                    cf_blocked_count += 1
-                    capture_and_upload_final_screenshot(page, maint_tid, outcome_hint="MAINT_BLOCKED", account_idx=idx)
-                    push_run_telemetry(
-                        task_id=maint_tid,
-                        status="MAINT_BLOCKED",
-                        account_idx=idx,
-                        duration_sec=time.time() - acc_start,
-                        is_retry=is_retry,
-                        is_prewarm=False,
-                        error=detail,
-                        had_customer_input=False,
-                        is_maintenance=True,
-                    )
-                elif state == "EXPIRED":
-                    print(f"❌ Account #{idx+1} [EXPIRED] ({detail})")
-                    capture_and_upload_final_screenshot(page, maint_tid, outcome_hint="MAINT_EXPIRED", account_idx=idx)
-                    mark_account_expired(idx)
-                    expired_count += 1
-                    push_run_telemetry(
-                        task_id=maint_tid,
-                        status="MAINT_EXPIRED",
-                        account_idx=idx,
-                        duration_sec=time.time() - acc_start,
-                        is_retry=is_retry,
-                        is_prewarm=False,
-                        error=detail,
-                        had_customer_input=False,
-                        is_maintenance=True,
-                    )
-                else:
-                    active_count += 1
-                    for btn_text in _CFG.get("popups", []):
-                        try:
-                            btn = page.locator(f'button:has-text("{btn_text}")').first
-                            if btn.count() > 0 and btn.is_visible():
-                                btn.click(timeout=1000)
-                        except Exception:
-                            pass
-
-                    try:
-                        urllib.request.urlopen(urllib.request.Request(
-                            f"{STORE_STATUS_BASE}/acc_{idx}.json",
-                            data=json.dumps({"isExpired": False}).encode("utf-8"),
-                            headers={"Content-Type": "application/json"},
-                            method="PATCH"
-                        ), timeout=4)
-                    except Exception:
-                        pass
-
-                    time.sleep(1.0)
-                    synced = sync_session_state(context, idx, page=page)
-                    if synced:
-                        refreshed_count += 1
-
-                    if not drift_checked:
-                        drift_checked = True
-                        run_zero_ai_drift_check(page, context, session_payload=sess_payload, source="nightly_maintenance")
-
-                    if not selector_updates:
-                        try:
-                            discovered = verify_and_introspect_selectors(page)
-                            if discovered:
-                                selector_updates.update(discovered)
-                        except Exception as e_sel:
-                            _log(f"⚠️ Selector note: {_safe_err(e_sel)}", verbose=True)
-
-                    capture_and_upload_final_screenshot(page, maint_tid, outcome_hint="MAINT_OK", account_idx=idx)
-                    push_run_telemetry(
-                        task_id=maint_tid,
-                        status="MAINT_OK",
-                        account_idx=idx,
-                        duration_sec=time.time() - acc_start,
-                        is_retry=is_retry,
-                        is_prewarm=False,
-                        error=None,
-                        had_customer_input=False,
-                        is_maintenance=True,
-                    )
-                    print(f"✅ Account #{idx+1} [AUTH_OK]")
-                return "DONE"
-            except Exception as e_acc:
-                safe_msg = _safe_err(e_acc)
-                print(f"⚠️ Maintenance error on Account #{idx+1}: {safe_msg}")
-                if page:
-                    capture_and_upload_final_screenshot(page, maint_tid, outcome_hint="MAINT_ERROR", account_idx=idx)
-                push_run_telemetry(
-                    task_id=maint_tid,
-                    status="MAINT_ERROR",
-                    account_idx=idx,
-                    duration_sec=time.time() - acc_start,
-                    is_retry=is_retry,
-                    is_prewarm=False,
-                    error=safe_msg,
-                    had_customer_input=False,
-                    is_maintenance=True,
-                )
-                return "ERROR"
-            finally:
-                if lock_acquired:
-                    try:
-                        atomic_unlock_account(idx, "nightly_maintenance")
-                    except Exception:
-                        pass
-                if context:
-                    try:
-                        context.close()
-                    except Exception:
-                        pass
-                if acc_profile_dir:
-                    shutil.rmtree(acc_profile_dir, ignore_errors=True)
-
-        skipped_for_retry = []
-        for pos_i, idx in enumerate(selected_indices):
-            res = maintain_single_account(idx, is_retry=False)
-            if res == "BUSY":
-                skipped_for_retry.append(idx)
-            if pos_i + 1 < len(selected_indices):
-                time.sleep(random.uniform(12.0, 22.0))
-
-        if skipped_for_retry:
-            time.sleep(15.0)
-            for pos_i, idx in enumerate(skipped_for_retry):
-                maintain_single_account(idx, is_retry=True)
-                if pos_i + 1 < len(skipped_for_retry):
-                    time.sleep(random.uniform(12.0, 22.0))
-
-    selector_status_msg = "Selectors verified (v2)"
-    if selector_updates:
-        try:
-            new_ver = sync_verified_selectors_to_store(selector_updates)
-            if new_ver:
-                selector_status_msg = f"Selectors updated to v{new_ver}"
-        except Exception as e_sync:
-            _log(f"⚠️ Selector sync notice: {_safe_err(e_sync)}", verbose=True)
-
-    pruned_tasks = cleanup_stale_tasks(max_age_hours=12)
-
+def _reset_daily_pool_quota(total: int):
+    """Resets daily usage to 0/N across all accounts while preserving active live leases."""
     reset_count = 0
     total_cap = 0
     try:
@@ -4100,25 +3782,452 @@ def run_scheduled_maintenance():
                     _log(f"🎯 Daily pool reset complete ({today_str})", verbose=True)
     except Exception as e_rst:
         print(f"⚠️ Quota auto-reset notice: {_safe_err(e_rst)}")
+    return reset_count, total_cap
 
+
+def _maintain_one_account_isolated(p, accounts, idx: int, run_ts: int, do_drift: bool = False, is_retry: bool = False):
+    """Checks exactly ONE account in an isolated browser profile on its own dedicated VM/IP."""
+    total = len(accounts)
+    now_ms = int(time.time() * 1000)
+    target_url = _CFG["t_url"]
+    session_ep = _CFG["s_ep"]
+
+    try:
+        check_url = f"{STORE_STATUS_BASE}/acc_{idx}.json"
+        req_c = urllib.request.Request(check_url, headers={"User-Agent": _UA})
+        with urllib.request.urlopen(req_c, timeout=5) as resp_c:
+            curr_status = json.loads(resp_c.read().decode("utf-8") or "{}")
+            booked_until = curr_status.get("bookedUntil", 0)
+            booked_by = curr_status.get("bookedBy", "")
+            is_busy = curr_status.get("isBusy", False)
+            if is_busy or (booked_until > now_ms and booked_by and booked_by != "nightly_maintenance"):
+                remain_sec = int((booked_until - now_ms) / 1000) if booked_until > now_ms else 0
+                print(f"⏳ Account #{idx+1} busy ({remain_sec}s lease).")
+                return {"idx": idx, "outcome": "BUSY", "synced": False, "selectorVersion": None}
+    except Exception as e_check:
+        _log(f"Lock check note on Account #{idx+1}: {_safe_err(e_check)}", verbose=True)
+
+    lock_acquired = False
+    try:
+        lock_url = f"{STORE_STATUS_BASE}/acc_{idx}.json"
+        req_l = urllib.request.Request(
+            lock_url,
+            data=json.dumps({"bookedBy": "nightly_maintenance", "bookedUntil": now_ms + 120_000}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="PATCH"
+        )
+        with urllib.request.urlopen(req_l, timeout=5) as resp_l:
+            lock_acquired = resp_l.status in (200, 204)
+    except Exception:
+        pass
+
+    context = None
+    page = None
+    acc_profile_dir = None
+    acc_start = time.time()
+    maint_tid = f"maint_{run_ts}_a{idx + 1:02d}"
+    new_sel_ver = None
+    try:
+        raw_cookie = get_active_session_blob(idx)
+        acc_profile_dir = tempfile.mkdtemp(prefix=f"studio_maint_a{idx}_")
+        context = _launch_stealth_context(p, acc_profile_dir)
+        page = context.pages[0] if context.pages else context.new_page()
+        inject_session_to_context(context, raw_cookie, page=page)
+
+        tag = f"[{'RETRY ' if is_retry else ''}{idx+1}/{total}]"
+        print(f"{tag} 🔍 Checking Account #{idx+1} on dedicated VM/IP...")
+
+        def _verify_live_session(check_session_api=False):
+            cf = wait_through_gate_challenge(page, max_wait_sec=15.0)
+            if cf:
+                return "GATE_BLOCKED", cf, None
+
+            auth_e = check_auth_expired(page)
+            if auth_e:
+                return "EXPIRED", auth_e, None
+
+            try:
+                comp = page.locator(_CFG["sel_comp"]).first
+                comp.wait_for(state="visible", timeout=15000)
+            except Exception:
+                late_cf = detect_gate_challenge(page)
+                if late_cf:
+                    return "GATE_BLOCKED", late_cf, None
+                late_auth = check_auth_expired(page)
+                if late_auth:
+                    return "EXPIRED", late_auth, None
+                return "GATE_BLOCKED", "Input surface timeout during maintenance check", None
+
+            payload = None
+            if check_session_api:
+                try:
+                    sess_res = page.evaluate("""async (ep) => {
+                        try {
+                            const r = await fetch(ep, { credentials: 'include' });
+                            if (!r.ok) return { _http: r.status };
+                            const ct = (r.headers.get('content-type') || '').toLowerCase();
+                            if (!ct.includes('application/json')) return { _non_json: r.status };
+                            const data = await r.json();
+                            return { _http: r.status, data };
+                        } catch (e) { return { _err: String(e) }; }
+                    }""", session_ep)
+                    if isinstance(sess_res, dict):
+                        if sess_res.get("_http") == 401:
+                            return "EXPIRED", "HTTP 401 unauthorized session", None
+                        if sess_res.get("_http") == 200:
+                            payload = sess_res.get("data")
+                except Exception:
+                    pass
+
+            return "ACTIVE", "Verified session + input ready", payload
+
+        page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
+        time.sleep(2.0)
+        state, detail, sess_payload = _verify_live_session(check_session_api=do_drift)
+
+        baseline_cookie = _get_baseline_session_blob(accounts[idx])
+        if state == "EXPIRED" and not _has_session_auth_token(raw_cookie) and baseline_cookie and not _session_blobs_equal(raw_cookie, baseline_cookie):
+            _log(f"⚠️ Account #{idx+1} synced token missing/corrupt; testing baseline...", verbose=True)
+            page = _hotswap_prepare_clean_page(context, page)
+            inject_session_to_context(context, baseline_cookie, page=page)
+            page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
+            time.sleep(2.0)
+            state, detail, sess_payload = _verify_live_session(check_session_api=do_drift)
+
+        if state == "GATE_BLOCKED":
+            print(f"🛡️ Account #{idx+1} [GATE_BLK] ({detail})")
+            capture_and_upload_final_screenshot(page, maint_tid, outcome_hint="MAINT_BLOCKED", account_idx=idx)
+            push_run_telemetry(
+                task_id=maint_tid, status="MAINT_BLOCKED", account_idx=idx,
+                duration_sec=time.time() - acc_start, is_retry=is_retry, is_prewarm=False,
+                error=detail, had_customer_input=False, is_maintenance=True,
+            )
+            return {"idx": idx, "outcome": "GATE_BLOCKED", "synced": False, "selectorVersion": None}
+        elif state == "EXPIRED":
+            print(f"❌ Account #{idx+1} [EXPIRED] ({detail})")
+            capture_and_upload_final_screenshot(page, maint_tid, outcome_hint="MAINT_EXPIRED", account_idx=idx)
+            mark_account_expired(idx)
+            push_run_telemetry(
+                task_id=maint_tid, status="MAINT_EXPIRED", account_idx=idx,
+                duration_sec=time.time() - acc_start, is_retry=is_retry, is_prewarm=False,
+                error=detail, had_customer_input=False, is_maintenance=True,
+            )
+            return {"idx": idx, "outcome": "EXPIRED", "synced": False, "selectorVersion": None}
+        else:
+            for btn_text in _CFG.get("popups", []):
+                try:
+                    btn = page.locator(f'button:has-text("{btn_text}")').first
+                    if btn.count() > 0 and btn.is_visible():
+                        btn.click(timeout=1000)
+                except Exception:
+                    pass
+
+            try:
+                urllib.request.urlopen(urllib.request.Request(
+                    f"{STORE_STATUS_BASE}/acc_{idx}.json",
+                    data=json.dumps({"isExpired": False}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="PATCH"
+                ), timeout=4)
+            except Exception:
+                pass
+
+            time.sleep(1.0)
+            synced = bool(sync_session_state(context, idx, page=page))
+
+            if do_drift:
+                run_zero_ai_drift_check(page, context, session_payload=sess_payload, source="nightly_maintenance")
+                try:
+                    discovered = verify_and_introspect_selectors(page)
+                    if discovered:
+                        new_sel_ver = sync_verified_selectors_to_store(discovered)
+                except Exception as e_sel:
+                    _log(f"⚠️ Selector note: {_safe_err(e_sel)}", verbose=True)
+
+            capture_and_upload_final_screenshot(page, maint_tid, outcome_hint="MAINT_OK", account_idx=idx)
+            push_run_telemetry(
+                task_id=maint_tid, status="MAINT_OK", account_idx=idx,
+                duration_sec=time.time() - acc_start, is_retry=is_retry, is_prewarm=False,
+                error=None, had_customer_input=False, is_maintenance=True,
+            )
+            print(f"✅ Account #{idx+1} [AUTH_OK] (synced={synced})")
+            return {"idx": idx, "outcome": "ACTIVE", "synced": synced, "selectorVersion": new_sel_ver}
+    except Exception as e_acc:
+        safe_msg = _safe_err(e_acc)
+        print(f"⚠️ Maintenance error on Account #{idx+1}: {safe_msg}")
+        if page:
+            capture_and_upload_final_screenshot(page, maint_tid, outcome_hint="MAINT_ERROR", account_idx=idx)
+        push_run_telemetry(
+            task_id=maint_tid, status="MAINT_ERROR", account_idx=idx,
+            duration_sec=time.time() - acc_start, is_retry=is_retry, is_prewarm=False,
+            error=safe_msg, had_customer_input=False, is_maintenance=True,
+        )
+        return {"idx": idx, "outcome": "ERROR", "synced": False, "selectorVersion": None}
+    finally:
+        if lock_acquired:
+            try:
+                atomic_unlock_account(idx, "nightly_maintenance")
+            except Exception:
+                pass
+        if context:
+            try:
+                context.close()
+            except Exception:
+                pass
+        if acc_profile_dir:
+            shutil.rmtree(acc_profile_dir, ignore_errors=True)
+
+
+def run_maintenance_prepare():
+    """Stage 1 (no browser): resets daily quota, prunes stale tasks, and builds 1-VM-per-account matrix plan."""
+    now_local = datetime.now(_STUDIO_TZ).strftime("%I:%M %p, %d %b %Y")
+    brand = _CFG.get("brand", "STUDIO")
+    reason_raw = str(os.environ.get("MAINT_REASON") or "Automated Scheduled Maintenance").strip()
+    is_manual = any(tok in reason_raw.lower() for tok in ("manual", "instant", "admin"))
+    force_all = str(os.environ.get("MAINT_FORCE_ALL", "0")).strip() == "1"
+    min_age_hours = 0 if (force_all or is_manual) else max(0, int(os.environ.get("MAINT_MIN_AGE_HOURS", "24") or "24"))
+
+    print(f"\n==================================================")
+    print(f"🌙 MAINTENANCE PREPARE (1 ACCOUNT = 1 DEDICATED VM/IP)")
+    print(f"⏰ Time: {now_local} | Reason: {reason_raw}")
+    print(f"==================================================")
+
+    accounts = get_decrypted_pool()
+    total = len(accounts)
+    run_ts = int(time.time() * 1000)
+
+    init_status_map = {}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"{STORE_STATUS_BASE}.json", headers={"User-Agent": _UA}), timeout=6) as r_is:
+            init_status_map = json.loads(r_is.read().decode("utf-8") or "{}")
+            if not isinstance(init_status_map, dict):
+                init_status_map = {}
+    except Exception:
+        init_status_map = {}
+
+    drift_baseline_exists = False
+    try:
+        with urllib.request.urlopen(urllib.request.Request(_alerts_store_url("drift_baseline.json"), headers={"User-Agent": _UA}), timeout=5) as r_db:
+            raw_db = r_db.read().decode("utf-8").strip()
+            if raw_db and raw_db != "null":
+                parsed_db = json.loads(raw_db)
+                drift_baseline_exists = bool(isinstance(parsed_db, dict) and parsed_db.get("cookieSchema"))
+    except Exception:
+        drift_baseline_exists = False
+
+    due_candidates = []
+    fallback_enabled = []
+    fresh_skipped_count = 0
+    expired_skipped_count = 0
+    disabled_skipped_count = 0
+    min_age_ms = min_age_hours * 3600 * 1000
+
+    for idx in range(total):
+        st_obj = init_status_map.get(f"acc_{idx}", {}) if isinstance(init_status_map.get(f"acc_{idx}"), dict) else {}
+        if st_obj.get("isDisabled"):
+            disabled_skipped_count += 1
+            continue
+        if not force_all and st_obj.get("isExpired"):
+            expired_skipped_count += 1
+            continue
+        last_sync = max(int(st_obj.get("lastCookieSync") or 0), int(_POOL_TIMESTAMP_MS or 0))
+        fallback_enabled.append((last_sync, idx))
+        if min_age_ms > 0 and last_sync > 0 and (run_ts - last_sync) < min_age_ms:
+            fresh_skipped_count += 1
+            continue
+        due_candidates.append((last_sync, idx))
+
+    due_candidates.sort(key=lambda item: (item[0], item[1]))
+    selected_indices = [idx for _, idx in due_candidates[:250]]
+
+    # Auto-seed Drift Watchdog baseline on first run even if all accounts are fresh
+    if not selected_indices and not drift_baseline_exists and fallback_enabled:
+        fallback_enabled.sort(key=lambda item: (item[0], item[1]))
+        selected_indices = [fallback_enabled[0][1]]
+        fresh_skipped_count = max(0, fresh_skipped_count - 1)
+        print(f"🧬 Drift baseline not seeded yet; scheduling Account #{selected_indices[0] + 1} on 1 dedicated VM.")
+
+    pruned_tasks = cleanup_stale_tasks(max_age_hours=12)
+    reset_count, total_cap = _reset_daily_pool_quota(total)
+    drift_idx = selected_indices[0] if selected_indices else -1
+
+    batch_id = f"maint_{run_ts}_batch"
+    batch_meta = {
+        "runTs": run_ts,
+        "total": total,
+        "selectedCount": len(selected_indices),
+        "freshSkipped": fresh_skipped_count,
+        "expiredSkipped": expired_skipped_count,
+        "disabledSkipped": disabled_skipped_count,
+        "minAgeHours": min_age_hours,
+        "resetCount": reset_count,
+        "totalCap": total_cap,
+        "prunedTasks": pruned_tasks,
+        "startedAt": run_ts,
+    }
+    try:
+        urllib.request.urlopen(urllib.request.Request(
+            f"{STORE_TASKS_BASE}/{batch_id}/meta.json",
+            data=json.dumps(batch_meta).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="PUT"
+        ), timeout=8)
+    except Exception as e_bm:
+        print(f"⚠️ Batch meta save notice: {_safe_err(e_bm)}")
+
+    print(
+        f"📋 Isolated Plan Ready: {len(selected_indices)}/{total} account(s) -> {len(selected_indices)} separate VMs/IPs "
+        f"(fresh_skipped={fresh_skipped_count}, expired_skipped={expired_skipped_count}, disabled={disabled_skipped_count})"
+    )
+
+    dispatch_admin_alert(
+        f"🌙 *{brand} - NIGHTLY MAINTENANCE STARTED*\n"
+        f"⏰ *Time:* {now_local}\n"
+        f"🖥️ *Mode:* 1 Account = 1 Isolated VM & Unique IP\n"
+        f"⏳ Launching {len(selected_indices)}/{total} isolated unit(s) (Fresh skipped: {fresh_skipped_count}) • Daily quota reset ✅"
+    )
+
+    gh_out = os.environ.get("GITHUB_OUTPUT", "").strip()
+    if gh_out:
+        with open(gh_out, "a", encoding="utf-8") as f_out:
+            f_out.write(f"run_ts={run_ts}\n")
+            f_out.write(f"has_accounts={'true' if selected_indices else 'false'}\n")
+            f_out.write(f"accounts_json={json.dumps(selected_indices if selected_indices else [-1])}\n")
+            f_out.write(f"drift_idx={drift_idx}\n")
+
+
+def run_maintenance_single_unit():
+    """Stage 2 (isolated VM): verifies exactly ONE account on its own dedicated IP and writes leaf result."""
+    acc_idx = int(os.environ.get("MAINT_ACC_IDX", "-1") or "-1")
+    if acc_idx < 0:
+        print("ℹ️ No account assigned to this unit. Exiting cleanly.")
+        return
+    run_ts = int(os.environ.get("MAINT_RUN_TS", "0") or "0") or int(time.time() * 1000)
+    drift_idx = int(os.environ.get("MAINT_DRIFT_IDX", "-2") or "-2")
+    do_drift = (acc_idx == drift_idx)
+
+    accounts = get_decrypted_pool()
+    if acc_idx >= len(accounts):
+        print(f"⚠️ Account index {acc_idx} out of range ({len(accounts)}).")
+        return
+
+    sync_playwright = _load_sync_playwright()
+    with sync_playwright() as p:
+        res = _maintain_one_account_isolated(p, accounts, acc_idx, run_ts, do_drift=do_drift, is_retry=False)
+        if res.get("outcome") == "BUSY":
+            print(f"⏳ Account #{acc_idx + 1} busy; waiting 20s for single retry...")
+            time.sleep(20.0)
+            res = _maintain_one_account_isolated(p, accounts, acc_idx, run_ts, do_drift=do_drift, is_retry=True)
+
+    batch_id = f"maint_{run_ts}_batch"
+    try:
+        urllib.request.urlopen(urllib.request.Request(
+            f"{STORE_TASKS_BASE}/{batch_id}/results/acc_{acc_idx}.json",
+            data=json.dumps(res).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="PUT"
+        ), timeout=8)
+    except Exception as e_wr:
+        print(f"⚠️ Unit result write notice: {_safe_err(e_wr)}")
+
+
+def run_maintenance_summarize():
+    """Stage 3 (no browser): aggregates all isolated VM unit results and sends one consolidated report."""
+    run_ts = int(os.environ.get("MAINT_RUN_TS", "0") or "0")
+    brand = _CFG.get("brand", "STUDIO")
+    batch_id = f"maint_{run_ts}_batch"
+    batch_data = {}
+    if run_ts > 0:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"{STORE_TASKS_BASE}/{batch_id}.json", headers={"User-Agent": _UA}), timeout=8) as r_b:
+                raw_b = r_b.read().decode("utf-8").strip()
+                if raw_b and raw_b != "null":
+                    batch_data = json.loads(raw_b) or {}
+        except Exception as e_rb:
+            print(f"⚠️ Batch read notice: {_safe_err(e_rb)}")
+
+    meta = batch_data.get("meta") if isinstance(batch_data.get("meta"), dict) else {}
+    results = batch_data.get("results") if isinstance(batch_data.get("results"), dict) else {}
+
+    total = int(meta.get("total") or 0)
+    selected_cnt = int(meta.get("selectedCount") or len(results))
+    fresh_skipped = int(meta.get("freshSkipped") or 0)
+    min_age_hours = int(meta.get("minAgeHours") or 0)
+    reset_count = int(meta.get("resetCount") or total)
+    total_cap = int(meta.get("totalCap") or 0)
+    pruned_tasks = int(meta.get("prunedTasks") or 0)
+
+    active_count = 0
+    refreshed_count = 0
+    expired_count = 0
+    cf_blocked_count = 0
+    busy_count = 0
+    sel_ver = None
+
+    for item in results.values():
+        if not isinstance(item, dict):
+            continue
+        out = str(item.get("outcome") or "").upper()
+        if out == "ACTIVE":
+            active_count += 1
+            if item.get("synced"):
+                refreshed_count += 1
+        elif out == "EXPIRED":
+            expired_count += 1
+        elif out == "GATE_BLOCKED":
+            cf_blocked_count += 1
+        elif out == "BUSY":
+            busy_count += 1
+        if item.get("selectorVersion"):
+            sel_ver = item.get("selectorVersion")
+
+    selector_status_msg = f"Selectors updated to v{sel_ver}" if sel_ver else "Selectors verified (v2)"
     end_local = datetime.now(_STUDIO_TZ).strftime("%I:%M %p, %d %b %Y")
+    fresh_note = f"Fresh <{min_age_hours}h Skipped: {fresh_skipped}" if min_age_hours > 0 else f"Skipped: {fresh_skipped}"
+    busy_line = f"⏳ *Busy (Deferred):* {busy_count}\n" if busy_count > 0 else ""
+
     summary_msg = (
         f"✅ *{brand} - NIGHTLY MAINTENANCE COMPLETED* 🌟\n"
         f"══════════════════════════════\n"
-        f"📊 *Pool Accounts:* {len(selected_indices)}/{total} Checked (Fresh <{min_age_hours}h Skipped: {fresh_skipped_count})\n"
+        f"🖥️ *Isolation:* 1 Account = 1 Separate VM/IP\n"
+        f"📊 *Pool Accounts:* {selected_cnt}/{total} Checked ({fresh_note})\n"
         f"🟢 *Active & Kept-Alive:* {active_count}\n"
         f"🔄 *Tokens Rotated & Synced:* {refreshed_count}\n"
         f"🔴 *Confirmed Expired:* {expired_count}\n"
         f"🛡️ *Challenge Skipped (Unchanged):* {cf_blocked_count}\n"
+        f"{busy_line}"
         f"🎯 *Daily Pool Reset:* {total_cap}/{total_cap} Available ({reset_count} Accounts Cleaned ✅)\n"
         f"🎯 *DOM Selectors:* {selector_status_msg}\n"
         f"🧹 *Ephemeral Tasks Pruned:* {pruned_tasks}\n"
         f"⏰ *Completion Time:* {end_local}\n"
         f"══════════════════════════════\n"
-        f"🛡️ Safe staggered keep-alive & daily pool capacity refreshed."
+        f"🛡️ Isolated per-VM keep-alive & daily pool capacity refreshed."
     )
     dispatch_admin_alert(summary_msg)
-    print(f"\n📊 Maintenance summary: checked={len(selected_indices)}/{total} (fresh_skipped={fresh_skipped_count}), active={active_count}, synced={refreshed_count}, expired={expired_count}, gate_skipped={cf_blocked_count}")
+    print(f"\n📊 Maintenance summary: checked={selected_cnt}/{total}, active={active_count}, synced={refreshed_count}, expired={expired_count}, gate_skipped={cf_blocked_count}, busy={busy_count}")
+
+    if run_ts > 0:
+        try:
+            urllib.request.urlopen(urllib.request.Request(
+                f"{STORE_TASKS_BASE}/{batch_id}.json",
+                headers={"User-Agent": _UA},
+                method="DELETE"
+            ), timeout=5)
+        except Exception:
+            pass
+
+
+def run_scheduled_maintenance():
+    """Fallback single-command entry point (for local runs outside GitHub Actions matrix)."""
+    run_ts = int(time.time() * 1000)
+    accounts = get_decrypted_pool()
+    total = len(accounts)
+    sync_playwright = _load_sync_playwright()
+    with sync_playwright() as p:
+        for idx in range(total):
+            _maintain_one_account_isolated(p, accounts, idx, run_ts, do_drift=(idx == 0), is_retry=False)
+    cleanup_stale_tasks(max_age_hours=12)
+    _reset_daily_pool_quota(total)
 
 
 if __name__ == "__main__":
@@ -4132,7 +4241,13 @@ if __name__ == "__main__":
                 event_data = json.load(f)
             target_task_id = event_data.get("client_payload", {}).get("task_id", "task_default")
 
-    if target_task_id == "nightly_maintenance" or os.environ.get("RUN_MODE") == "NIGHTLY_MAINTENANCE":
+    if target_task_id == "nightly_prepare":
+        run_maintenance_prepare()
+    elif target_task_id == "nightly_unit":
+        run_maintenance_single_unit()
+    elif target_task_id == "nightly_summarize":
+        run_maintenance_summarize()
+    elif target_task_id == "nightly_maintenance" or os.environ.get("RUN_MODE") == "NIGHTLY_MAINTENANCE":
         run_scheduled_maintenance()
     else:
         try:
