@@ -769,7 +769,7 @@ def update_task_result(task_id, status, image_b64=None, error=None, account_idx=
         _log(f"⚠️ Telemetry push note: {_safe_err(e_tel)}", verbose=True)
 
 
-def push_run_telemetry(task_id, status, account_idx=None, duration_sec=None, is_retry=False, is_prewarm=False, parent_task_id=None, error=None, device_id=None, had_customer_input=None, is_maintenance=False):
+def push_run_telemetry(task_id, status, account_idx=None, duration_sec=None, is_retry=False, is_prewarm=False, parent_task_id=None, error=None, device_id=None, had_customer_input=None, is_maintenance=False, is_probe=False, source_task_id=None, probe_note=None):
     """Writes execution metadata to telemetry store."""
     if not task_id:
         return
@@ -791,7 +791,10 @@ def push_run_telemetry(task_id, status, account_idx=None, duration_sec=None, is_
             "isRetry": bool(is_retry),
             "isPrewarm": bool(is_prewarm),
             "isMaintenance": True if is_maintenance else None,
-            "hadCustomerInput": bool(had_customer_input) if had_customer_input is not None else (not bool(is_prewarm) and not bool(is_maintenance)),
+            "isProbe": True if is_probe else None,
+            "sourceTaskId": source_task_id or None,
+            "probeNote": probe_note or None,
+            "hadCustomerInput": bool(had_customer_input) if had_customer_input is not None else (not bool(is_prewarm) and not bool(is_maintenance) and not bool(is_probe)),
             "parentTaskId": parent_task_id or None,
             "error": _safe_err(error) if error else None,
             "timestamp": int(time.time() * 1000)
@@ -1787,8 +1790,12 @@ def run_zero_ai_drift_check(page, context, session_payload=None, source="nightly
 
 
 def inspect_quota_and_restore_bonus(page, context, account_idx, slot_id=None):
-    """Inspects image quota status via composer menu and updates pool state."""
+    """Inspects image quota status via composer menu, uploads open-menu proof screenshot, and logs telemetry."""
     print(f"🔍 [PROBE] Running quota verification on Account #{account_idx + 1}...")
+    probe_t0 = time.time()
+    is_standalone_probe = bool(slot_id and str(slot_id).startswith("probe_acc_"))
+    probe_tid = str(slot_id) if is_standalone_probe else f"probe_{int(time.time() * 1000)}_a{int(account_idx) + 1:02d}"
+    src_tid = None if is_standalone_probe else (str(slot_id) if slot_id else None)
     try:
         gate_err = wait_through_gate_challenge(page, max_wait_sec=12.0)
         if gate_err:
@@ -1807,6 +1814,13 @@ def inspect_quota_and_restore_bonus(page, context, account_idx, slot_id=None):
         plus_btn = page.locator(_CFG["sel_plus"]).first
         if plus_btn.count() == 0 or not plus_btn.is_visible():
             print(f"⚠️ [PROBE] Action trigger missing for Account #{account_idx + 1}")
+            capture_and_upload_final_screenshot(page, probe_tid, outcome_hint="PROBE_ERROR", account_idx=account_idx)
+            push_run_telemetry(
+                task_id=probe_tid, status="PROBE_ERROR", account_idx=account_idx,
+                duration_sec=time.time() - probe_t0, is_probe=True, source_task_id=src_tid,
+                probe_note="Action menu trigger missing", error="DOM missing in quota probe: sel_plus",
+                had_customer_input=False
+            )
             report_system_drift(["DOM missing in quota probe: sel_plus"], source="quota_probe")
             return False
         plus_btn.click(timeout=5000)
@@ -1819,10 +1833,16 @@ def inspect_quota_and_restore_bonus(page, context, account_idx, slot_id=None):
 
         if img_elem.count() == 0:
             print(f"⚠️ [PROBE] Target option missing for Account #{account_idx + 1}")
+            capture_and_upload_final_screenshot(page, probe_tid, outcome_hint="PROBE_ERROR", account_idx=account_idx)
+            push_run_telemetry(
+                task_id=probe_tid, status="PROBE_ERROR", account_idx=account_idx,
+                duration_sec=time.time() - probe_t0, is_probe=True, source_task_id=src_tid,
+                probe_note="Target menu item missing", error="DOM missing in quota probe: sel_probe_item",
+                had_customer_input=False
+            )
             report_system_drift(["DOM missing in quota probe: sel_probe_item"], source="quota_probe")
             return False
 
-        is_standalone_probe = bool(slot_id and str(slot_id).startswith("probe_acc_"))
         anc_sel = str(_CFG.get("probe_anc") or "").strip()
         parent_loc = img_elem.locator(anc_sel).first if anc_sel else img_elem.locator("..")
         if not parent_loc or parent_loc.count() == 0:
@@ -1837,10 +1857,6 @@ def inspect_quota_and_restore_bonus(page, context, account_idx, slot_id=None):
             is_item_disabled = (aria_dis == "true") or (data_dis is not None and str(data_dis).strip().lower() != "false")
         except Exception:
             pass
-        try:
-            page.keyboard.press("Escape")
-        except Exception:
-            pass
 
         p_lower = parent_text.lower()
         time_match = re.search(r"(?:until|after)\s+([0-9]{1,2}:[0-9]{2}\s*(?:AM|PM|am|pm)?)", parent_text, re.IGNORECASE)
@@ -1850,7 +1866,16 @@ def inspect_quota_and_restore_bonus(page, context, account_idx, slot_id=None):
         has_zero = bool(re.search(r"(?<!\d)0\s*(?:images?)?\s*left", p_lower)) or ("0 left" in p_lower) or ("0 images left" in p_lower)
         lock_words = _CFG.get("probe_lock_words") or _CFG.get("probe_words", [])
         is_locked = is_item_disabled or has_zero or bool(reset_time_raw) or any(k in p_lower for k in lock_words)
-        print(f"📋 [PROBE] Account #{account_idx + 1} locked={bool(is_locked)} disabled={is_item_disabled} reset='{reset_time_npt or reset_time_raw}'")
+
+        # Capture proof screenshot BEFORE closing the open '+' menu so lock/timer state is visible in Admin UI
+        probe_hint = "PROBE_COOLDOWN" if is_locked else "PROBE_BONUS"
+        capture_and_upload_final_screenshot(page, probe_tid, outcome_hint=probe_hint, account_idx=account_idx)
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+
+        print(f"📋 [PROBE] Account #{account_idx + 1} locked={bool(is_locked)} disabled={is_item_disabled} reset='{reset_time_npt or reset_time_raw}' probeId={probe_tid}")
 
         brand = _CFG.get("brand", "STUDIO")
         if is_locked:
@@ -1861,6 +1886,12 @@ def inspect_quota_and_restore_bonus(page, context, account_idx, slot_id=None):
                     update_slot_data(slot_id, {"status": "COMPLETED", "result": "BLOCKED", "resetTime": reset_time_npt})
 
             sync_session_state(context, account_idx)
+            note_cd = f"Cooldown confirmed ({reset_time_npt} NPT)" if reset_time_npt else "Cooldown confirmed (0 left)"
+            push_run_telemetry(
+                task_id=probe_tid, status="PROBE_COOLDOWN", account_idx=account_idx,
+                duration_sec=time.time() - probe_t0, is_probe=True, source_task_id=src_tid,
+                probe_note=note_cd, had_customer_input=False
+            )
 
             dispatch_admin_alert(
                 f"🔒 *{brand} - COOLDOWN CONFIRMED*\n"
@@ -1908,6 +1939,11 @@ def inspect_quota_and_restore_bonus(page, context, account_idx, slot_id=None):
                     update_slot_data(slot_id, {"status": "COMPLETED", "result": "BONUS_AWARDED", "newUsage": new_usage})
 
             sync_session_state(context, account_idx)
+            push_run_telemetry(
+                task_id=probe_tid, status="PROBE_BONUS", account_idx=account_idx,
+                duration_sec=time.time() - probe_t0, is_probe=True, source_task_id=src_tid,
+                probe_note=f"+1 Bonus Restored (Usage -> {new_usage})", had_customer_input=False
+            )
 
             dispatch_admin_alert(
                 f"🎉 *{brand} - BONUS QUOTA RESTORED!* ⚡\n"
@@ -1926,6 +1962,13 @@ def inspect_quota_and_restore_bonus(page, context, account_idx, slot_id=None):
             mark_account_expired(account_idx)
         else:
             print(f"⚠️ [PROBE] Error: {_safe_err(e_probe)}")
+        capture_and_upload_final_screenshot(page, probe_tid, outcome_hint="PROBE_ERROR", account_idx=account_idx)
+        push_run_telemetry(
+            task_id=probe_tid, status="PROBE_ERROR", account_idx=account_idx,
+            duration_sec=time.time() - probe_t0, is_probe=True, source_task_id=src_tid,
+            probe_note="Auth expired during probe" if auth_err else "Quota probe failed",
+            error=auth_err or _safe_err(e_probe), had_customer_input=False
+        )
         if slot_id:
             atomic_unlock_account(account_idx, slot_id)
             if str(slot_id).startswith("probe_acc_"):
@@ -2688,6 +2731,7 @@ def process_runner_task(slot_id):
 
         if is_quota_probe:
             inspect_quota_and_restore_bonus(page, context, account_idx, slot_id)
+            shot_guard["done"] = True
             _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard)
             return
 
