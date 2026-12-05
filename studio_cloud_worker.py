@@ -2,11 +2,13 @@ import base64
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -33,34 +35,42 @@ def _log(msg, verbose=False):
     print(msg)
 
 
-def encrypt_data_aes(plain_text):
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-    from cryptography.hazmat.primitives import padding
+def _get_cipher_key():
+    return hashlib.sha256(MASTER_SALT).digest()
 
-    key = hashlib.sha256(MASTER_SALT).digest()
-    iv = os.urandom(16)
-    padder = padding.PKCS7(128).padder()
-    padded_data = padder.update(plain_text.encode("utf-8")) + padder.finalize()
-    cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
-    encryptor = cipher.encryptor()
-    ciphertext = encryptor.update(padded_data) + encryptor.finalize()
-    return base64.b64encode(iv + ciphertext).decode("utf-8")
+
+def encrypt_data_aes(plain_text):
+    return base64.b64encode(_encrypt_bytes_aes(plain_text.encode("utf-8"))).decode("utf-8")
 
 
 def decrypt_data_aes(enc_b64):
+    return _decrypt_bytes_aes(base64.b64decode(enc_b64)).decode("utf-8")
+
+
+def _encrypt_bytes_aes(raw_bytes):
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
     from cryptography.hazmat.primitives import padding
 
-    key = hashlib.sha256(MASTER_SALT).digest()
-    combined = base64.b64decode(enc_b64)
-    iv = combined[:16]
-    ciphertext = combined[16:]
+    key = _get_cipher_key()
+    iv = os.urandom(16)
+    padder = padding.PKCS7(128).padder()
+    padded = padder.update(raw_bytes) + padder.finalize()
     cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
-    decryptor = cipher.decryptor()
-    raw = decryptor.update(ciphertext) + decryptor.finalize()
+    enc = cipher.encryptor()
+    return iv + enc.update(padded) + enc.finalize()
+
+
+def _decrypt_bytes_aes(enc_bytes):
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives import padding
+
+    key = _get_cipher_key()
+    iv, ciphertext = enc_bytes[:16], enc_bytes[16:]
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+    dec = cipher.decryptor()
+    padded = dec.update(ciphertext) + dec.finalize()
     unpadder = padding.PKCS7(128).unpadder()
-    decrypted = unpadder.update(raw) + unpadder.finalize()
-    return decrypted.decode("utf-8")
+    return unpadder.update(padded) + unpadder.finalize()
 
 
 _ENC_CFG_RAW = (os.environ.get("WORKER_CFG_ENC") or "").strip()
@@ -187,6 +197,55 @@ class TaskExecutionContext:
         self.is_completed = False
         self.swapped_from = None
         self.switch_reason = None
+        self.pw = None
+        self.context = None
+        self.browser = None
+        self.page = None
+        self.user_data_dir = None
+        self.using_portable = False
+        self.seed_ts = 0
+        self.save_profile_on_close = False
+
+    def bind_session(self, pw, context, page, user_data_dir, using_portable=False, seed_ts=0):
+        self.pw = pw
+        self.context = context
+        self.browser = context
+        self.page = page
+        self.user_data_dir = user_data_dir
+        self.using_portable = bool(using_portable)
+        self.seed_ts = int(seed_ts or 0)
+        self.save_profile_on_close = False
+
+    def swap_to_account(self, new_idx, new_cookie, save_old_profile=False):
+        old_ctx = self.context
+        old_dir = self.user_data_dir
+        old_idx = self.active_idx
+        old_seed_ts = self.seed_ts
+        should_save = bool(save_old_profile and self.save_profile_on_close and old_dir and old_idx is not None)
+        if old_ctx is not None:
+            if should_save:
+                _clear_ip_bound_cookies(old_ctx)
+            try:
+                old_ctx.close()
+            except Exception:
+                pass
+        if should_save:
+            try:
+                _save_and_upload_portable_profile(old_dir, old_idx, seed_ts=old_seed_ts)
+            except Exception:
+                pass
+        if old_dir:
+            shutil.rmtree(old_dir, ignore_errors=True)
+        self.context = None
+        self.browser = None
+        self.page = None
+        self.user_data_dir = None
+        self.save_profile_on_close = False
+
+        ctx, pg, pdir, is_port, used_ts = _open_account_context(self.pw, new_idx, new_cookie, dir_prefix=f"studio_prof_{self.slot_id[:16]}_")
+        self.active_idx = new_idx
+        self.bind_session(self.pw, ctx, pg, pdir, using_portable=is_port, seed_ts=used_ts)
+        return pg
 
     def record_locked(self, idx):
         if idx is not None:
@@ -612,6 +671,220 @@ def _hotswap_prepare_clean_page(context, current_page):
         except Exception:
             pass
     return new_page
+
+
+_CACHE_STRIP_REL_PATHS = (
+    os.path.join("Default", "Cache"),
+    os.path.join("Default", "Code Cache"),
+    os.path.join("Default", "GPUCache"),
+    os.path.join("Default", "DawnCache"),
+    os.path.join("Default", "DawnGraphiteCache"),
+    os.path.join("Default", "DawnWebGPUCache"),
+    os.path.join("Default", "blob_storage"),
+    os.path.join("Default", "File System"),
+    os.path.join("Default", "Service Worker", "CacheStorage"),
+    os.path.join("Default", "Service Worker", "ScriptCache"),
+    "GrShaderCache",
+    "ShaderCache",
+    "GraphiteDawnCache",
+    "Safe Browsing",
+    "WidevineCdm",
+    "OptimizationGuidePredictionModels",
+    "Crashpad",
+    "BrowserMetrics",
+)
+_LOCK_FILE_NAMES = ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile")
+
+
+def _clear_ip_bound_cookies(context):
+    """Strips IP-bound anti-bot cookies before closing Chrome so they never travel to another VM IP."""
+    if context is None:
+        return
+    skip_names = set(_CFG.get("skip_ck") or ())
+    if not skip_names:
+        return
+    for ck_name in skip_names:
+        try:
+            context.clear_cookies(name=ck_name)
+        except TypeError:
+            try:
+                pages = getattr(context, "pages", None) or []
+                live_p = next((pg for pg in pages if not pg.is_closed()), None)
+                if live_p is not None:
+                    cdp = context.new_cdp_session(live_p)
+                    for nm in skip_names:
+                        for dom in (_CFG.get("c_doms") or []):
+                            try:
+                                cdp.send("Network.deleteCookies", {"name": nm, "domain": dom})
+                                cdp.send("Network.deleteCookies", {"name": nm, "domain": f".{dom}"})
+                            except Exception:
+                                pass
+                    try:
+                        cdp.detach()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            break
+        except Exception:
+            continue
+
+
+def _delete_portable_profile(account_idx):
+    prof_ep = _CFG.get("prof_ep", "")
+    if account_idx is None or not EDGE_HOOK_URL or not prof_ep:
+        return
+    try:
+        sig = _make_profile_sig(account_idx)
+        req = urllib.request.Request(
+            f"{EDGE_HOOK_URL}{prof_ep}?acc={int(account_idx)}",
+            headers={"X-Worker-Sig": sig, "User-Agent": _UA},
+            method="DELETE",
+        )
+        urllib.request.urlopen(req, timeout=6)
+    except Exception:
+        pass
+
+
+def _make_profile_sig(account_idx):
+    return hashlib.sha256(f"{MASTER_SALT_STR}:profile:{int(account_idx)}".encode("utf-8")).hexdigest()
+
+
+def _strip_profile_caches(profile_dir):
+    if not profile_dir or not os.path.isdir(profile_dir):
+        return
+    for rel in _CACHE_STRIP_REL_PATHS:
+        target = os.path.join(profile_dir, rel)
+        if os.path.isdir(target):
+            shutil.rmtree(target, ignore_errors=True)
+    for lname in _LOCK_FILE_NAMES:
+        lp = os.path.join(profile_dir, lname)
+        if os.path.lexists(lp):
+            try:
+                os.unlink(lp)
+            except Exception:
+                pass
+
+
+def _get_account_seed_ts(account_idx, acc_obj=None):
+    if acc_obj is None:
+        try:
+            accs = get_decrypted_pool()
+            if 0 <= int(account_idx) < len(accs):
+                acc_obj = accs[int(account_idx)]
+        except Exception:
+            acc_obj = None
+    per_acc_ts = int(acc_obj.get("timestamp") or 0) if isinstance(acc_obj, dict) else 0
+    seed_ts = per_acc_ts if per_acc_ts > 0 else int(_POOL_TIMESTAMP_MS or 0)
+    try:
+        req = urllib.request.Request(f"{STORE_STATUS_BASE}/acc_{int(account_idx)}.json", headers={"User-Agent": _UA})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            st = json.loads(r.read().decode("utf-8") or "{}")
+            if isinstance(st, dict):
+                seed_ts = max(seed_ts, int(st.get("profileSeedTs") or 0))
+    except Exception:
+        pass
+    return seed_ts
+
+
+def _safe_extract_tar(tar_obj, dest_dir):
+    real_dest = os.path.realpath(dest_dir)
+    for member in tar_obj.getmembers():
+        if member.islnk() or member.issym():
+            continue
+        target_path = os.path.realpath(os.path.join(real_dest, member.name))
+        if target_path != real_dest and not target_path.startswith(real_dest + os.sep):
+            continue
+        tar_obj.extract(member, dest_dir)
+
+
+def _download_portable_profile(account_idx, dest_dir, expected_seed_ts=0):
+    prof_ep = _CFG.get("prof_ep", "")
+    if not EDGE_HOOK_URL or not prof_ep:
+        return False, 0, "NO_EDGE_ENDPOINT"
+    try:
+        t_dl = time.time()
+        sig = _make_profile_sig(account_idx)
+        url = f"{EDGE_HOOK_URL}{prof_ep}?acc={int(account_idx)}"
+        req = urllib.request.Request(url, headers={"X-Worker-Sig": sig, "User-Agent": _UA}, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status != 200:
+                return False, 0, f"HTTP_{resp.status}"
+            remote_seed_ts = int(resp.headers.get("X-Profile-Seed-Ts") or 0)
+            if expected_seed_ts > 0 and remote_seed_ts < expected_seed_ts:
+                _log(f"ℹ️ Account #{int(account_idx)+1}: Stored profile seed stale ({remote_seed_ts} < {expected_seed_ts}); re-bootstrapping...", verbose=True)
+                return False, remote_seed_ts, "STALE_SEED"
+            enc_blob = resp.read()
+        tar_bytes = _decrypt_bytes_aes(enc_blob)
+        os.makedirs(dest_dir, exist_ok=True)
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tar:
+            _safe_extract_tar(tar, dest_dir)
+        _strip_profile_caches(dest_dir)
+        dl_ms = int((time.time() - t_dl) * 1000)
+        _log(f"🧳 Account #{int(account_idx)+1}: Loaded portable profile ({len(enc_blob)/1048576:.2f} MB in {dl_ms}ms)", verbose=True)
+        return True, (remote_seed_ts or expected_seed_ts), "HIT"
+    except urllib.error.HTTPError as e_http:
+        if e_http.code == 404:
+            return False, 0, "MISS"
+        _log(f"ℹ️ Account #{int(account_idx)+1}: Portable profile fetch note (HTTP {e_http.code})", verbose=True)
+        return False, 0, f"HTTP_{e_http.code}"
+    except Exception as e_dl:
+        _log(f"⚠️ Account #{int(account_idx)+1}: Portable profile load notice: {_safe_err(e_dl)}", verbose=True)
+        return False, 0, "ERROR"
+
+
+def _save_and_upload_portable_profile(profile_dir, account_idx, seed_ts=0):
+    prof_ep = _CFG.get("prof_ep", "")
+    if not EDGE_HOOK_URL or not prof_ep or not profile_dir or not os.path.isdir(profile_dir):
+        return False
+    try:
+        _strip_profile_caches(profile_dir)
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6) as tar:
+            tar.add(profile_dir, arcname=".")
+        enc_blob = _encrypt_bytes_aes(buf.getvalue())
+        if len(enc_blob) > 19 * 1024 * 1024:
+            _log(f"⚠️ Account #{int(account_idx)+1}: Profile blob too large ({len(enc_blob)} bytes); skipping upload", verbose=True)
+            return False
+        sig = _make_profile_sig(account_idx)
+        url = f"{EDGE_HOOK_URL}{prof_ep}?acc={int(account_idx)}"
+        req = urllib.request.Request(
+            url,
+            data=enc_blob,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-Worker-Sig": sig,
+                "X-Profile-Seed-Ts": str(int(seed_ts or 0)),
+                "User-Agent": _UA,
+            },
+            method="PUT",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            if resp.status not in (200, 201):
+                return False
+        now_ms = int(time.time() * 1000)
+        try:
+            st_patch = {
+                "profileReady": True,
+                "profileUpdatedAt": now_ms,
+                "profileBytes": len(enc_blob),
+            }
+            if int(seed_ts or 0) > 0:
+                st_patch["profileSeedTs"] = int(seed_ts)
+            st_req = urllib.request.Request(
+                f"{STORE_STATUS_BASE}/acc_{int(account_idx)}.json",
+                data=json.dumps(st_patch).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": _UA},
+                method="PATCH",
+            )
+            urllib.request.urlopen(st_req, timeout=5)
+        except Exception:
+            pass
+        _log(f"🧳 Account #{int(account_idx)+1}: Saved portable profile ({len(enc_blob)/1048576:.2f} MB)", verbose=True)
+        return True
+    except Exception as e_up:
+        _log(f"⚠️ Account #{int(account_idx)+1}: Portable profile save notice: {_safe_err(e_up)}", verbose=True)
+        return False
 
 
 def sync_session_state(context, account_idx, page=None, fallback_ls=None):
@@ -1212,11 +1485,12 @@ def mark_account_expired(account_idx):
         expire_url = f"{STORE_STATUS_BASE}/acc_{account_idx}.json"
         req = urllib.request.Request(
             expire_url,
-            data=json.dumps({"isExpired": True, "isBusy": False, "bookedBy": "", "bookedUntil": 0, "activeRunnerRepo": "", "freshCookie": None, "lastCookieSync": 0}).encode("utf-8"),
+            data=json.dumps({"isExpired": True, "isBusy": False, "bookedBy": "", "bookedUntil": 0, "activeRunnerRepo": "", "freshCookie": None, "lastCookieSync": 0, "profileReady": False}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="PATCH"
         )
         urllib.request.urlopen(req, timeout=5)
+        _delete_portable_profile(account_idx)
         try:
             sec_del = urllib.request.Request(
                 f"{STORE_SECRETS_BASE}/acc_{account_idx}.json",
@@ -1703,16 +1977,17 @@ def find_and_lock_next_account(slot_id, exclude_indices=None, device_id=""):
 
                 if remaining > 0:
                     last_blocked_at = int(acc_info.get("lastBlockedAt", 0) or 0)
-                    is_soft_blocked = 1 if (last_blocked_at > 0 and (now_ms - last_blocked_at) < 90_000) else 0
+                    is_soft_blocked = 1 if (last_blocked_at > 0 and (now_ms - last_blocked_at) < 300_000) else 0
                     last_used = int(acc_info.get("lastUsed", 0) or 0)
-                    candidates.append((is_soft_blocked, -remaining, last_used, i))
+                    is_recent_cool = 1 if (last_used > 0 and (now_ms - last_used) < 360_000) else 0
+                    candidates.append((is_soft_blocked, is_recent_cool, -remaining, last_used, i))
 
             if candidates:
                 candidates.sort()
-                top_sb, top_nrem, top_lu, _ = candidates[0]
+                top_sb, top_rc, top_nrem, top_lu, _ = candidates[0]
                 best_candidates = [
-                    idx for sb, nrem, lu, idx in candidates
-                    if sb == top_sb and nrem == top_nrem and lu == top_lu
+                    idx for sb, rc, nrem, lu, idx in candidates
+                    if sb == top_sb and rc == top_rc and nrem == top_nrem and lu == top_lu
                 ]
                 import random
                 chosen_idx = random.choice(best_candidates)
@@ -1768,23 +2043,6 @@ def check_auth_expired(page):
     return None
 
 
-def build_dynamic_user_agent(browser):
-    """Builds a fingerprint-consistent User-Agent matching the live browser version & OS."""
-    try:
-        ver = (browser.version or "").strip()
-    except Exception:
-        ver = ""
-    if not ver or not re.match(r"^\d+\.\d+", ver):
-        ver = "136.0.0.0"
-    if sys.platform.startswith("win"):
-        platform_token = "Windows NT 10.0; Win64; x64"
-    elif sys.platform == "darwin":
-        platform_token = "Macintosh; Intel Mac OS X 10_15_7"
-    else:
-        platform_token = "X11; Linux x86_64"
-    return f"Mozilla/5.0 ({platform_token}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver} Safari/537.36"
-
-
 _CACHED_IP_TZ = None
 
 
@@ -1823,7 +2081,7 @@ def _load_sync_playwright():
 
 
 def _launch_stealth_context(p, user_data_dir):
-    """Launches authentic headed Chrome on Xvfb (persistent profile, IP-matched TZ, zero custom JS overrides)."""
+    """Launches authentic headed Chrome on Xvfb (portable persistent profile, IP-matched TZ, zero custom JS overrides)."""
     use_headless = sys.platform.startswith("linux") and not os.environ.get("DISPLAY")
     browser_tz = detect_ip_timezone()
     return p.chromium.launch_persistent_context(
@@ -1834,12 +2092,28 @@ def _launch_stealth_context(p, user_data_dir):
         locale="en-US",
         timezone_id=browser_tz,
         args=[
+            "--password-store=basic",
             "--no-sandbox",
             "--disable-setuid-sandbox",
             "--disable-dev-shm-usage",
             "--window-size=1280,850",
         ]
     )
+
+
+def _open_account_context(p, account_idx, raw_cookie, dir_prefix="studio_prof_"):
+    """Opens a persistent Chrome context from stored portable profile, or auto-bootstraps from session seed."""
+    seed_ts = _get_account_seed_ts(account_idx)
+    user_data_dir = tempfile.mkdtemp(prefix=f"{dir_prefix}a{int(account_idx)}_")
+    prof_ok, used_seed_ts, prof_reason = _download_portable_profile(account_idx, user_data_dir, expected_seed_ts=seed_ts)
+    context = _launch_stealth_context(p, user_data_dir)
+    page = context.pages[0] if context.pages else context.new_page()
+    if prof_ok:
+        print(f"🧳 Account #{int(account_idx)+1}: Opened Portable Chrome Profile (zero injection)")
+        return context, page, user_data_dir, True, (used_seed_ts or seed_ts)
+    inject_session_to_context(context, raw_cookie, page=page)
+    print(f"🛠️ Account #{int(account_idx)+1}: Auto-bootstrapping Portable Profile ({prof_reason})...")
+    return context, page, user_data_dir, False, seed_ts
 
 
 def detect_gate_challenge(page):
@@ -2434,6 +2708,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
 
     cf_err = wait_through_gate_challenge(page, max_wait_sec=18.0)
     if cf_err:
+        task_ctx.save_profile_on_close = False
         err = f"TRANSIENT_TIMEOUT: GATE_CHALLENGE_BLOCKED on Account #{int(current_acc_idx)+1} ({cf_err})"
         print(f"🛡️ {err}")
         _report_runner_runtime_health("infra_fail", current_acc_idx, err)
@@ -2453,6 +2728,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
     if not composer_ready:
         cf_err = detect_gate_challenge(page)
         if cf_err:
+            task_ctx.save_profile_on_close = False
             err = f"TRANSIENT_TIMEOUT: GATE_CHALLENGE_BLOCKED on Account #{int(current_acc_idx)+1} ({cf_err})"
             print(f"🛡️ {err}")
             _report_runner_runtime_health("infra_fail", current_acc_idx, err)
@@ -2467,9 +2743,11 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
         if auth_err:
             err = f"EXPLICIT_AUTH_EXPIRED: Account #{int(old_idx)+1}: {auth_err}"
             print(f"❌ {err}")
+            task_ctx.save_profile_on_close = False
             mark_account_expired(old_idx)
         else:
             print(f"⚠️ Input surface not ready within 30s on Account #{int(old_idx)+1}.")
+            task_ctx.save_profile_on_close = False
 
         atomic_unlock_account(old_idx, slot_id)
         task_ctx.record_unlocked(old_idx)
@@ -2486,8 +2764,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
                 "switchReason": switch_reason
             })
             try:
-                page = _hotswap_prepare_clean_page(page.context, page)
-                inject_session_to_context(page.context, new_cookie, page=page)
+                page = task_ctx.swap_to_account(new_idx, new_cookie, save_old_profile=False)
                 page.goto(_CFG["t_url"], wait_until="domcontentloaded", timeout=45000)
                 time.sleep(1.0)
                 for btn_text in _CFG.get("popups", []):
@@ -2497,12 +2774,14 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
                 composer = page.locator(comp_sel).first
                 composer.wait_for(state="visible", timeout=30000)
                 task_ctx.active_idx = new_idx
+                task_ctx.save_profile_on_close = True
                 current_acc_idx = new_idx
                 _CURRENT_TASK_META["accountIndex"] = new_idx
                 composer_ready = True
                 print(f"✅ Hot-swap Account #{new_idx+1} ready")
             except Exception as e_swap:
                 print(f"❌ Hot-swap failed on Account #{new_idx+1}: {_safe_err(e_swap)}")
+                task_ctx.save_profile_on_close = False
                 atomic_unlock_account(new_idx, slot_id)
                 task_ctx.record_unlocked(new_idx)
                 update_task_result(slot_id, "FAILED", error=f"TRANSIENT_TIMEOUT: Hot-swap Account #{new_idx+1} failed ({_safe_err(e_swap)})", account_idx=new_idx)
@@ -2516,6 +2795,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
             return False
 
     sync_session_state(page.context, current_acc_idx, page=page)
+    task_ctx.save_profile_on_close = True
 
     photo_uploaded = False
     if not temp_img_path or not os.path.exists(temp_img_path):
@@ -2570,6 +2850,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
                 err = f"TRANSIENT_TIMEOUT: File input attach timed out ({_safe_err(e)})"
                 print(f"❌ {err}")
                 sync_session_state(page.context, current_acc_idx, page=page)
+                task_ctx.save_profile_on_close = True
                 update_task_result(slot_id, "FAILED", error=err, account_idx=current_acc_idx)
                 update_slot_data(slot_id, {"status": "FAILED"})
                 return False
@@ -2592,6 +2873,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
         err = "TRANSIENT_TIMEOUT: Media attachment confirmation timed out"
         print(f"❌ {err}")
         sync_session_state(page.context, current_acc_idx, page=page)
+        task_ctx.save_profile_on_close = True
         update_task_result(slot_id, "FAILED", error=err, account_idx=current_acc_idx)
         update_slot_data(slot_id, {"status": "FAILED"})
         return False
@@ -2768,6 +3050,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
             slot_patch["switchReason"] = switch_reason or "Redirected"
         update_slot_data(slot_id, slot_patch)
         sync_session_state(page.context, current_acc_idx, page=page)
+        task_ctx.save_profile_on_close = True
 
         new_usage = 0
         try:
@@ -2819,9 +3102,12 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
                 reset_time_str = _convert_browser_clock_to_studio_tz(reset_time_raw) if reset_time_raw else None
                 mark_account_rate_limited(old_idx, reset_time_str)
                 err = f"EXPLICIT_RATE_LIMIT: Account #{int(old_idx)+1}"
+                save_old = True
             else:
+                task_ctx.save_profile_on_close = False
                 mark_account_expired(old_idx)
                 err = f"EXPLICIT_AUTH_EXPIRED: Account #{int(old_idx)+1}"
+                save_old = False
 
             print(f"⚠️ {err}")
             atomic_unlock_account(old_idx, slot_id)
@@ -2839,8 +3125,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
                     "switchReason": switch_reason
                 })
                 try:
-                    page = _hotswap_prepare_clean_page(page.context, page)
-                    inject_session_to_context(page.context, new_cookie, page=page)
+                    page = task_ctx.swap_to_account(new_idx, new_cookie, save_old_profile=save_old)
                     page.goto(_CFG["t_url"], wait_until="domcontentloaded", timeout=45000)
                     time.sleep(1.0)
                     for btn_text in _CFG.get("popups", []):
@@ -2859,6 +3144,7 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
                     )
                 except Exception as ex_swap:
                     _log(f"⚠️ Hot-swap re-execution failed on Account #{new_idx+1}: {_safe_err(ex_swap)}", verbose=True)
+                    task_ctx.save_profile_on_close = False
                     atomic_unlock_account(new_idx, slot_id)
                     task_ctx.record_unlocked(new_idx)
 
@@ -2869,12 +3155,14 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
             mark_account_rate_limited(current_acc_idx, reset_time_str)
             err = f"EXPLICIT_RATE_LIMIT: Account #{int(current_acc_idx)+1}"
         elif is_auth_expired:
+            task_ctx.save_profile_on_close = False
             mark_account_expired(current_acc_idx)
             err = f"EXPLICIT_AUTH_EXPIRED: Account #{int(current_acc_idx)+1}"
         else:
             err = f"TRANSIENT_TIMEOUT: Output element not detected within 90s"
             _report_runner_runtime_health("infra_fail", current_acc_idx, err)
             sync_session_state(page.context, current_acc_idx, page=page)
+            task_ctx.save_profile_on_close = True
         print(f"❌ {err}")
         update_task_result(slot_id, "FAILED", error=err, account_idx=current_acc_idx)
         update_slot_data(slot_id, {"status": "FAILED"})
@@ -3056,21 +3344,18 @@ def process_runner_task(slot_id):
     })
     t_start = time.time()
 
-    gate_routes = tuple(_CFG.get("g_routes", []))
-    abort_routes = tuple(_CFG.get("abort_routes", []))
     target_url = _CFG["t_url"]
 
     try:
       with sync_playwright() as p, ExitStack() as _pw_stack:
-        user_data_dir = tempfile.mkdtemp(prefix=f"studio_prof_{slot_id[:16]}_")
-        _pw_stack.callback(lambda: shutil.rmtree(user_data_dir, ignore_errors=True))
-        context = _launch_stealth_context(p, user_data_dir)
+        _pw_stack.callback(lambda: shutil.rmtree(task_ctx.user_data_dir, ignore_errors=True) if task_ctx.user_data_dir else None)
+        context, page, user_data_dir, using_portable, acc_seed_ts = _open_account_context(
+            p, account_idx, raw_cookie, dir_prefix=f"studio_prof_{slot_id[:16]}_"
+        )
         browser = context  # persistent context manages full browser lifecycle
-
-        page = context.pages[0] if context.pages else context.new_page()
-        inject_session_to_context(context, raw_cookie, page=page)
-        shot_guard = {"done": False}
-        _pw_stack.callback(lambda: _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard))
+        task_ctx.bind_session(p, context, page, user_data_dir, using_portable=using_portable, seed_ts=acc_seed_ts)
+        shot_guard = {"done": False, "task_ctx": task_ctx}
+        _pw_stack.callback(lambda: _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard, task_ctx=task_ctx))
 
         def _navigate_and_check_preflight(gate_wait_sec=12.0):
             page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
@@ -3088,6 +3373,13 @@ def process_runner_task(slot_id):
         pre_state, auth_err = _navigate_and_check_preflight(gate_wait_sec=12.0)
         switched_from = None
         switch_reason = None
+        if pre_state == "EXPIRED" and task_ctx.using_portable and _has_session_auth_token(raw_cookie):
+            _log(f"⚠️ Account #{account_idx + 1} portable profile expired; retrying stored fresh session...", verbose=True)
+            page = _hotswap_prepare_clean_page(context, page)
+            task_ctx.page = page
+            inject_session_to_context(context, raw_cookie, page=page)
+            pre_state, auth_err = _navigate_and_check_preflight(gate_wait_sec=12.0)
+
         if pre_state == "EXPIRED" and not _has_session_auth_token(raw_cookie):
             try:
                 pool_accs = get_decrypted_pool()
@@ -3097,6 +3389,7 @@ def process_runner_task(slot_id):
             if baseline_cookie and not _session_blobs_equal(raw_cookie, baseline_cookie):
                 _log(f"⚠️ Account #{account_idx + 1} fresh token missing/corrupt; retrying pool baseline...", verbose=True)
                 page = _hotswap_prepare_clean_page(context, page)
+                task_ctx.page = page
                 inject_session_to_context(context, baseline_cookie, page=page)
                 pre_state, auth_err = _navigate_and_check_preflight(gate_wait_sec=12.0)
                 if pre_state == "OK":
@@ -3114,6 +3407,7 @@ def process_runner_task(slot_id):
                         pass
 
         if pre_state in ("EXPIRED", "GATE_BLOCKED"):
+            task_ctx.save_profile_on_close = False
             if pre_state == "GATE_BLOCKED":
                 print(f"🛡️ Pre-flight bot gate active on Account #{account_idx + 1}: {auth_err} (preserving session)")
             else:
@@ -3140,10 +3434,12 @@ def process_runner_task(slot_id):
                     "switchedFrom": switched_from,
                     "switchReason": switch_reason
                 })
-                page = _hotswap_prepare_clean_page(context, page)
-                inject_session_to_context(context, new_cookie, page=page)
+                page = task_ctx.swap_to_account(new_idx, new_cookie, save_old_profile=False)
+                context = task_ctx.context
+                browser = task_ctx.browser
                 pre_state2, auth_err2 = _navigate_and_check_preflight(gate_wait_sec=12.0)
                 if pre_state2 != "OK":
+                    task_ctx.save_profile_on_close = False
                     if pre_state2 == "GATE_BLOCKED":
                         print(f"🛡️ Fallback Account #{account_idx + 1} blocked by gate: {auth_err2} (preserving session)")
                         _report_runner_runtime_health("infra_fail", old_idx, f"PREFLIGHT_GATE_BLOCKED: {auth_err}")
@@ -3164,6 +3460,7 @@ def process_runner_task(slot_id):
                 _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard)
                 return
 
+        task_ctx.save_profile_on_close = True
         if is_quota_probe:
             inspect_quota_and_restore_bonus(page, context, account_idx, slot_id)
             shot_guard["done"] = True
@@ -3207,8 +3504,8 @@ def process_runner_task(slot_id):
                     device_id=device_id,
                     error="Cancelled by operator during boot"
                 )
-                task_ctx.release_all_locks()
                 _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard)
+                task_ctx.release_all_locks()
                 return
             if current_status == "PENDING":
                 current_slot = fetch_slot_data(slot_id)
@@ -3218,6 +3515,7 @@ def process_runner_task(slot_id):
         if is_prewarm and not has_input and current_status != "PENDING":
             cf_err = wait_through_gate_challenge(page, max_wait_sec=22.0)
             if cf_err:
+                task_ctx.save_profile_on_close = False
                 cf_st = None
                 try:
                     req_cf = urllib.request.Request(f"{STORE_TASKS_BASE}/{slot_id}/status.json", headers={"User-Agent": _UA})
@@ -3264,12 +3562,13 @@ def process_runner_task(slot_id):
                         device_id=device_id,
                         error="Cancelled by operator during standby boot"
                     )
-                    task_ctx.release_all_locks()
                     _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard)
+                    task_ctx.release_all_locks()
                     return
 
                 late_cf = detect_gate_challenge(page)
                 if late_cf:
+                    task_ctx.save_profile_on_close = False
                     err = f"TRANSIENT_TIMEOUT: Pre-warm blocked by gate challenge on Account #{account_idx + 1} ({late_cf})"
                     print(f"🛡️ {err}")
                     _report_runner_runtime_health("infra_fail", account_idx, err)
@@ -3285,9 +3584,11 @@ def process_runner_task(slot_id):
                 old_pw_idx = account_idx
                 if late_auth:
                     print(f"❌ Standby late auth expired on Account #{old_pw_idx + 1}: {late_auth}")
+                    task_ctx.save_profile_on_close = False
                     mark_account_expired(old_pw_idx)
                 else:
                     print(f"⚠️ Standby input timeout on Account #{old_pw_idx + 1}; attempting Hot-Swap...")
+                    task_ctx.save_profile_on_close = False
 
                 atomic_unlock_account(old_pw_idx, slot_id)
                 task_ctx.record_unlocked(old_pw_idx)
@@ -3307,8 +3608,9 @@ def process_runner_task(slot_id):
                         "switchReason": switch_reason
                     })
                     try:
-                        page = _hotswap_prepare_clean_page(context, page)
-                        inject_session_to_context(context, new_cookie, page=page)
+                        page = task_ctx.swap_to_account(new_idx, new_cookie, save_old_profile=False)
+                        context = task_ctx.context
+                        browser = task_ctx.browser
                         page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
                         time.sleep(1.0)
                         for btn_text in _CFG.get("popups", []):
@@ -3320,11 +3622,13 @@ def process_runner_task(slot_id):
                             raise RuntimeError(f"GATE_CHALLENGE_BLOCKED ({swap_cf})")
                         page.locator(_CFG["sel_comp"]).first.wait_for(state="visible", timeout=20000)
                         sync_session_state(context, new_idx, page=page)
+                        task_ctx.save_profile_on_close = True
                         swapped_ok = True
                         print(f"✅ Standby Hot-Swap succeeded: Account #{new_idx + 1} ready")
                     except Exception as e_sw:
                         err = f"TRANSIENT_TIMEOUT: Standby Hot-Swap Account #{new_idx + 1} failed ({_safe_err(e_sw)})"
                         print(f"⚠️ {err}")
+                        task_ctx.save_profile_on_close = False
                         atomic_unlock_account(new_idx, slot_id, soft_block=("GATE_CHALLENGE_BLOCKED" in str(e_sw)))
                         task_ctx.record_unlocked(new_idx)
                 else:
@@ -3356,8 +3660,8 @@ def process_runner_task(slot_id):
                     device_id=device_id,
                     error="Cancelled by operator during standby boot"
                 )
-                task_ctx.release_all_locks()
                 _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard)
+                task_ctx.release_all_locks()
                 return
 
             if pre_ready_status != "PENDING":
@@ -3407,10 +3711,10 @@ def process_runner_task(slot_id):
                     if not auth_ok:
                         err = f"SERVER_AUTH_REJECTED: {auth_err}"
                         print(f"🛑 Slot {_mask_task(slot_id)} rejected on pickup (AUTH_GUARD)")
-                        task_ctx.release_all_locks()
                         update_task_result(slot_id, "FAILED", error=err)
                         update_slot_data(slot_id, {"status": "FAILED", "error": err})
                         _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard)
+                        task_ctx.release_all_locks()
                         return
                     t_start = t_start + standby_wait
                     _CURRENT_TASK_START = t_start
@@ -3440,8 +3744,8 @@ def process_runner_task(slot_id):
                         device_id=device_id,
                         error="Cancelled by operator during standby"
                     )
-                    task_ctx.release_all_locks()
                     _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard)
+                    task_ctx.release_all_locks()
                     return
 
                 time.sleep(0.8)
@@ -3458,8 +3762,8 @@ def process_runner_task(slot_id):
                     device_id=device_id,
                     error="180s watchdog expired with no operator input"
                 )
-                task_ctx.release_all_locks()
                 _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard)
+                task_ctx.release_all_locks()
                 return
         else:
             print(f"⚡ Direct task execution (boot: {time.time() - t_start:.2f}s)")
@@ -3481,8 +3785,8 @@ def process_runner_task(slot_id):
             print(f"❌ {err}")
             update_task_result(slot_id, "FAILED", error=err, account_idx=task_ctx.active_idx)
             update_slot_data(slot_id, {"status": "FAILED"})
-            task_ctx.release_all_locks()
             _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard)
+            task_ctx.release_all_locks()
             return
 
         try:
@@ -3495,15 +3799,16 @@ def process_runner_task(slot_id):
                 dress_b64=dress_b64
             )
         finally:
-            task_ctx.release_all_locks()
             _close_browser_with_shot(page, browser, slot_id, task_ctx.active_idx, shot_guard)
+            task_ctx.release_all_locks()
     finally:
         task_ctx.release_all_locks()
 
 
 def capture_and_upload_final_screenshot(page, task_id, outcome_hint="", account_idx=None):
     """Captures final browser JPEG (quality=78) and uploads via authenticated edge hook."""
-    if not task_id or not page or not EDGE_HOOK_URL:
+    shot_ep = _CFG.get("shot_ep", "")
+    if not task_id or not page or not EDGE_HOOK_URL or not shot_ep:
         return False
     try:
         if page.is_closed():
@@ -3512,7 +3817,6 @@ def capture_and_upload_final_screenshot(page, task_id, outcome_hint="", account_
         if not img_bytes or len(img_bytes) < 100:
             return False
         sig = hashlib.sha256(f"{MASTER_SALT_STR}:{task_id}".encode("utf-8")).hexdigest()
-        shot_ep = _CFG.get("shot_ep", "/api/runner-screenshot")
         upload_url = f"{EDGE_HOOK_URL}{shot_ep}?taskId={urllib.parse.quote(str(task_id))}"
         headers = {
             "Content-Type": "image/jpeg",
@@ -3532,24 +3836,49 @@ def capture_and_upload_final_screenshot(page, task_id, outcome_hint="", account_
     return False
 
 
-def _close_browser_with_shot(page, browser, task_id, account_idx, shot_guard):
-    """Guarantees at most one final frame upload per run right before closing browser."""
+def _close_browser_with_shot(page, browser, task_id, account_idx, shot_guard, task_ctx=None):
+    """Guarantees final frame upload, clean browser close, and deferred Portable Profile save."""
+    if task_ctx is None and isinstance(shot_guard, dict):
+        task_ctx = shot_guard.get("task_ctx")
+    live_page = (task_ctx.page if (task_ctx is not None and task_ctx.page is not None) else page)
+    live_browser = (task_ctx.browser if (task_ctx is not None and task_ctx.browser is not None) else browser)
+    live_idx = (task_ctx.active_idx if (task_ctx is not None and task_ctx.active_idx is not None) else account_idx)
+
     if not shot_guard.get("done"):
         shot_guard["done"] = True
-        target_page = page
+        target_page = live_page
         try:
-            if (target_page is None or target_page.is_closed()) and browser is not None and getattr(browser, "pages", None):
-                for cand_p in reversed(browser.pages):
+            if (target_page is None or target_page.is_closed()) and live_browser is not None and getattr(live_browser, "pages", None):
+                for cand_p in reversed(live_browser.pages):
                     if not cand_p.is_closed():
                         target_page = cand_p
                         break
         except Exception:
             pass
-        capture_and_upload_final_screenshot(target_page, task_id, account_idx=account_idx)
-    try:
-        browser.close()
-    except Exception:
-        pass
+        capture_and_upload_final_screenshot(target_page, task_id, account_idx=live_idx)
+    if live_browser is not None:
+        if task_ctx is not None and task_ctx.save_profile_on_close:
+            _clear_ip_bound_cookies(live_browser)
+        try:
+            live_browser.close()
+        except Exception:
+            pass
+    if task_ctx is not None:
+        prof_dir = task_ctx.user_data_dir
+        should_save = bool(task_ctx.save_profile_on_close and prof_dir and live_idx is not None)
+        seed_ts = task_ctx.seed_ts
+        task_ctx.context = None
+        task_ctx.browser = None
+        task_ctx.page = None
+        task_ctx.user_data_dir = None
+        task_ctx.save_profile_on_close = False
+        if should_save:
+            try:
+                _save_and_upload_portable_profile(prof_dir, live_idx, seed_ts=seed_ts)
+            except Exception:
+                pass
+        if prof_dir:
+            shutil.rmtree(prof_dir, ignore_errors=True)
 
 
 def verify_and_introspect_selectors(page):
@@ -3824,15 +4153,17 @@ def _maintain_one_account_isolated(p, accounts, idx: int, run_ts: int, do_drift:
     context = None
     page = None
     acc_profile_dir = None
+    acc_seed_ts = 0
+    using_portable = False
+    save_portable = False
     acc_start = time.time()
     maint_tid = f"maint_{run_ts}_a{idx + 1:02d}"
     new_sel_ver = None
     try:
         raw_cookie = get_active_session_blob(idx)
-        acc_profile_dir = tempfile.mkdtemp(prefix=f"studio_maint_a{idx}_")
-        context = _launch_stealth_context(p, acc_profile_dir)
-        page = context.pages[0] if context.pages else context.new_page()
-        inject_session_to_context(context, raw_cookie, page=page)
+        context, page, acc_profile_dir, using_portable, acc_seed_ts = _open_account_context(
+            p, idx, raw_cookie, dir_prefix=f"studio_maint_a{idx}_"
+        )
 
         tag = f"[{'RETRY ' if is_retry else ''}{idx+1}/{total}]"
         print(f"{tag} 🔍 Checking Account #{idx+1} on dedicated VM/IP...")
@@ -3885,6 +4216,14 @@ def _maintain_one_account_isolated(p, accounts, idx: int, run_ts: int, do_drift:
         time.sleep(2.0)
         state, detail, sess_payload = _verify_live_session(check_session_api=do_drift)
 
+        if state == "EXPIRED" and using_portable and _has_session_auth_token(raw_cookie):
+            _log(f"⚠️ Account #{idx+1} portable profile expired; retrying stored fresh session...", verbose=True)
+            page = _hotswap_prepare_clean_page(context, page)
+            inject_session_to_context(context, raw_cookie, page=page)
+            page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
+            time.sleep(2.0)
+            state, detail, sess_payload = _verify_live_session(check_session_api=do_drift)
+
         baseline_cookie = _get_baseline_session_blob(accounts[idx])
         if state == "EXPIRED" and not _has_session_auth_token(raw_cookie) and baseline_cookie and not _session_blobs_equal(raw_cookie, baseline_cookie):
             _log(f"⚠️ Account #{idx+1} synced token missing/corrupt; testing baseline...", verbose=True)
@@ -3934,6 +4273,7 @@ def _maintain_one_account_isolated(p, accounts, idx: int, run_ts: int, do_drift:
 
             time.sleep(1.0)
             synced = bool(sync_session_state(context, idx, page=page))
+            save_portable = True
 
             if do_drift:
                 run_zero_ai_drift_check(page, context, session_payload=sess_payload, source="nightly_maintenance")
@@ -3964,18 +4304,25 @@ def _maintain_one_account_isolated(p, accounts, idx: int, run_ts: int, do_drift:
         )
         return {"idx": idx, "outcome": "ERROR", "synced": False, "selectorVersion": None}
     finally:
+        if context:
+            if save_portable:
+                _clear_ip_bound_cookies(context)
+            try:
+                context.close()
+            except Exception:
+                pass
+        if save_portable and acc_profile_dir:
+            try:
+                _save_and_upload_portable_profile(acc_profile_dir, idx, seed_ts=acc_seed_ts)
+            except Exception:
+                pass
+        if acc_profile_dir:
+            shutil.rmtree(acc_profile_dir, ignore_errors=True)
         if lock_acquired:
             try:
                 atomic_unlock_account(idx, "nightly_maintenance")
             except Exception:
                 pass
-        if context:
-            try:
-                context.close()
-            except Exception:
-                pass
-        if acc_profile_dir:
-            shutil.rmtree(acc_profile_dir, ignore_errors=True)
 
 
 def run_maintenance_prepare():
@@ -4030,9 +4377,15 @@ def run_maintenance_prepare():
         if not force_all and st_obj.get("isExpired"):
             expired_skipped_count += 1
             continue
-        last_sync = max(int(st_obj.get("lastCookieSync") or 0), int(_POOL_TIMESTAMP_MS or 0))
+        is_portable_ready = bool(st_obj.get("profileReady"))
+        last_sync = max(
+            int(st_obj.get("lastUsed") or 0),
+            int(st_obj.get("lastCookieSync") or 0),
+            int(st_obj.get("profileUpdatedAt") or 0),
+            int(_POOL_TIMESTAMP_MS or 0),
+        )
         fallback_enabled.append((last_sync, idx))
-        if min_age_ms > 0 and last_sync > 0 and (run_ts - last_sync) < min_age_ms:
+        if min_age_ms > 0 and is_portable_ready and last_sync > 0 and (run_ts - last_sync) < min_age_ms:
             fresh_skipped_count += 1
             continue
         due_candidates.append((last_sync, idx))
@@ -4110,6 +4463,10 @@ def run_maintenance_single_unit():
     if acc_idx >= len(accounts):
         print(f"⚠️ Account index {acc_idx} out of range ({len(accounts)}).")
         return
+
+    stagger_sec = (acc_idx % 5) * 1.5
+    if stagger_sec > 0:
+        time.sleep(stagger_sec)
 
     sync_playwright = _load_sync_playwright()
     with sync_playwright() as p:
