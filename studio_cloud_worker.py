@@ -2834,9 +2834,22 @@ def execute_render_job(page, slot_id, account_idx, prompt, img_b64, t_start, dev
             except Exception:
                 pass
             file_input = page.locator(_CFG["sel_file_nc"]).first
-            if file_input.count() == 0:
-                file_input = page.locator(_CFG["sel_file"]).first
-            file_input.wait_for(state="attached", timeout=12000)
+            try:
+                file_input.wait_for(state="attached", timeout=8000)
+            except Exception:
+                # Wake lazy-mounted file inputs via '+' menu if needed before falling back to sel_file
+                try:
+                    plus_btn = page.locator(_CFG["sel_plus"]).first
+                    if plus_btn.count() > 0 and plus_btn.is_visible():
+                        plus_btn.click(timeout=2000)
+                        page.wait_for_timeout(500)
+                        page.keyboard.press("Escape")
+                except Exception:
+                    pass
+                file_input = page.locator(_CFG["sel_file_nc"]).first
+                if file_input.count() == 0:
+                    file_input = page.locator(_CFG["sel_file"]).first
+                file_input.wait_for(state="attached", timeout=6000)
             if temp_dress_path:
                 try:
                     file_input.evaluate("el => el.setAttribute('multiple', '')")
